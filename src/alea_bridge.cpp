@@ -177,6 +177,12 @@ std::string serialize_manifest_impl(const AleaHandoffManifest& manifest) {
         << "\",\n"
         << "  \"contract_digest\": \""
         << json_escape(manifest.contract_digest) << "\",\n";
+    if (manifest.schema_minor >= 1) {
+        out << "  \"source_length_unit_to_mm\": "
+            << manifest.source_length_unit_to_mm << ",\n"
+            << "  \"geometry_length_unit_to_mm\": "
+            << manifest.geometry_length_unit_to_mm << ",\n";
+    }
     const AleaBridgeCapabilities& c = manifest.capabilities;
     out << "  \"capabilities\": {\"provider\": \""
         << json_escape(c.provider) << "\", \"provider_version\": \""
@@ -451,6 +457,7 @@ std::string alea_bridge_policy_digest(const ConversionOptions& options) {
           << options.default_density << '|'
           << options.require_convex_cells << '|'
           << options.split_union_cells << '|'
+          << options.coalesce_fragments << '|'
           << options.union_decomposed_pieces << '|'
           << options.allow_overlaps << '|'
           << options.overlap_volume_threshold << '|'
@@ -464,8 +471,12 @@ AleaHandoffManifest make_alea_handoff_manifest(
     const alea_system_t* system,
     const ConversionReport& report,
     std::string source_digest,
-    std::string policy_digest) {
+    std::string policy_digest,
+    double geometry_length_unit_to_mm) {
     AleaHandoffManifest result;
+    result.source_length_unit_to_mm = report.length_unit_to_mm;
+    result.geometry_length_unit_to_mm = geometry_length_unit_to_mm == 0.0
+        ? result.source_length_unit_to_mm : geometry_length_unit_to_mm;
     result.producer_version = "0.1.0";
     result.libalea_version = alea_version() ? alea_version() : "unknown";
     result.source_digest = std::move(source_digest);
@@ -633,6 +644,13 @@ bool validate_alea_handoff_manifest(const AleaHandoffManifest& manifest,
     }
     if (manifest.libalea_version.empty()) {
         set_error(error, "Alea handoff is missing the provider version");
+        return false;
+    }
+    if (!std::isfinite(manifest.source_length_unit_to_mm)
+        || manifest.source_length_unit_to_mm <= 0.0
+        || !std::isfinite(manifest.geometry_length_unit_to_mm)
+        || manifest.geometry_length_unit_to_mm <= 0.0) {
+        set_error(error, "invalid source or Alea geometry length unit");
         return false;
     }
     std::set<int> cell_ids;

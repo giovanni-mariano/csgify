@@ -5,6 +5,8 @@
 #include "session_view.hpp"
 #include "recipe.hpp"
 #include "qt/cad_job_controller.hpp"
+#include "qt/bore_fill_dialog.hpp"
+#include "qt/material_inventory_dialog.hpp"
 #include "qt/agent_conversation_dock.hpp"
 #if CSGIFY_HAVE_OPENAI_PROVIDER
 #include "qt/openai_agent_provider.hpp"
@@ -25,6 +27,8 @@
 #include <Aspect_NeutralWindow.hxx>
 #endif
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <gp_Circ.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -88,6 +92,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
@@ -232,7 +237,7 @@ public:
 
     QPaintEngine* paintEngine() const override { return nullptr; }
 
-    void setSelectionCallback(std::function<void(const std::string&)> callback) {
+    void setSelectionCallback(std::function<void(const std::string&, bool)> callback) {
         on_selection_ = std::move(callback);
     }
 
@@ -289,8 +294,20 @@ public:
     }
 
     void showReviewOverlays(const ViewerReviewContext& review) {
+        const bool update_wall = review_.has_medium || review.has_medium;
         review_ = review;
-        if (initialized_) rebuildOverlays();
+        if (initialized_) {
+            rebuildOverlays();
+            if (update_wall) applyPresentation();
+        }
+    }
+
+    void showBoreHealing(BoreHealingVisuals preview) {
+        healing_ = std::move(preview);
+        if (initialized_) {
+            rebuildOverlays();
+            applyPresentation();
+        }
     }
 
     void fitAll() {
@@ -327,14 +344,15 @@ public:
         applyPresentation();
     }
 
-    void selectId(const std::string& id) {
+    void selectId(const std::string& id, std::set<std::string> group = {}) {
+        selected_group_ = std::move(group);
         if (context_.IsNull()) return;
         selected_id_ = id;
         presentation_ = Presentation::local_context;
         applyPresentation();
         context_->ClearSelected(false);
         for (const auto& item : shapes_) {
-            if (id_matches(item.first, id)) {
+            if (selected_group_.size() <= 1 && id_matches(item.first, id)) {
                 context_->SetSelected(item.second, false);
                 break;
             }
@@ -406,7 +424,7 @@ protected:
                 const auto found = ais_ids_.find(selected.get());
                 if (found != ais_ids_.end()) {
                     selected_id_ = found->second;
-                    if (on_selection_) on_selection_(selected_id_);
+                    if (on_selection_) on_selection_(found->second, event->modifiers().testFlag(Qt::ControlModifier));
                     break;
                 }
             }
@@ -577,6 +595,12 @@ private:
     void rebuildOverlays() {
         if (context_.IsNull()) return;
         clearOverlays();
+        const Quantity_Color fill_colors[] = {
+            Quantity_Color(0.10, 0.85, 0.85, Quantity_TOC_sRGB),
+            Quantity_Color(0.95, 0.75, 0.18, Quantity_TOC_sRGB)
+        };
+        for (std::size_t i = 0; i < healing_.fills.size(); ++i)
+            addOverlay(new AIS_Shape(healing_.fills[i].second), fill_colors[i % 2], 0.15);
         if (candidate_) {
             std::vector<PlaneSpec> planes = candidate_->planes;
             if (planes.empty() && candidate_->plane_valid) {
@@ -679,6 +703,14 @@ private:
                                            Quantity_TOC_sRGB), 0.18);
                     }
                 };
+                const auto rim = [&](const gp_Pnt& centre, const gp_Dir& normal, double radius,
+                                     const Quantity_Color& color) {
+                    const gp_Circ circle(gp_Ax2(centre, normal), radius);
+                    Handle(AIS_Shape) shape = new AIS_Shape(BRepBuilderAPI_MakeEdge(circle).Shape());
+                    shape->SetWidth(3.0);
+                    addOverlay(shape, color, 0.0, AIS_WireFrame);
+                };
+                const Quantity_Color boundary_color(1.0, 0.65, 0.10, Quantity_TOC_sRGB);
                 if (!medium.network.segments.empty()) {
                     for (const MediumNetworkSegment& segment
                          : medium.network.segments) {
@@ -689,9 +721,21 @@ private:
                             segment.radius, segment.top_radius,
                             segment.conical);
                     }
+                    for (const auto& port : medium.network.ports) {
+                        const bool joined = port.disposition == MediumPortDisposition::connect_to_port;
+                        if (joined && port.id > port.peer_port_id) continue;
+                        rim(gp_Pnt(port.center[0], port.center[1], port.center[2]),
+                            gp_Dir(port.normal[0], port.normal[1], port.normal[2]), port.radius,
+                            joined ? Quantity_Color(0.15, 0.85, 0.35, Quantity_TOC_sRGB) : boundary_color);
+                    }
                 } else {
                     add_medium_shape(medium.base, medium.height, medium.radius,
                                      medium.top_radius, medium.conical);
+                    const gp_Pnt start(medium.base.x, medium.base.y, medium.base.z);
+                    const gp_Vec length(medium.height.x, medium.height.y, medium.height.z);
+                    rim(start, gp_Dir(length), medium.radius, boundary_color);
+                    rim(start.Translated(length), gp_Dir(length),
+                        medium.conical ? medium.top_radius : medium.radius, boundary_color);
                 }
             } catch (...) {
             }
@@ -739,7 +783,7 @@ private:
     }
 
     bool isSelectedShape(const std::string& id) const {
-        if (id_matches(id, selected_id_)) return true;
+        if (selected_group_.count(id) || id_matches(id, selected_id_)) return true;
         const auto source = source_ids_.find(id);
         return source != source_ids_.end() && !source->second.empty()
             && id_matches(source->second, selected_id_);
@@ -798,7 +842,23 @@ private:
                 continue;
             }
             context_->Display(item.second, AIS_Shaded, 0, false);
-            if (selected) {
+            const bool healing_host = std::any_of(healing_.fills.begin(), healing_.fills.end(),
+                [&](const auto& fill) { return fill.first == item.first; });
+            if (item.first == healing_.hardware_id && !healing_.hardware_id.empty()) {
+                context_->SetColor(item.second, Quantity_Color(0.95, 0.27, 0.20, Quantity_TOC_sRGB), false);
+                context_->SetTransparency(item.second, 0.55, false);
+            } else if (healing_host) {
+                context_->SetColor(item.second, Quantity_Color(0.55, 0.60, 0.63, Quantity_TOC_sRGB), false);
+                context_->SetTransparency(item.second, 0.78, false);
+            } else if (review_.has_medium && review_.medium_proposal.ok
+                && (id_matches(item.first, review_.medium_proposal.host_shape_id)
+                    || std::any_of(review_.medium_proposal.network.segments.begin(),
+                                   review_.medium_proposal.network.segments.end(), [&](const auto& segment) {
+                        return id_matches(item.first, segment.source_shape_id);
+                    }))) {
+                context_->SetColor(item.second, Quantity_Color(0.55, 0.60, 0.63, Quantity_TOC_sRGB), false);
+                context_->SetTransparency(item.second, 0.78, false);
+            } else if (selected) {
                 context_->SetColor(item.second,
                     Quantity_Color(0.05, 0.78, 1.00, Quantity_TOC_sRGB), false);
                 context_->SetTransparency(item.second, 0.0, false);
@@ -866,12 +926,14 @@ private:
     std::map<std::string, Bnd_Box> bounds_;
     std::set<std::string> overlap_ids_;
     std::unordered_map<std::string, JobHighlightRole> job_highlights_;
+    BoreHealingVisuals healing_;
     std::vector<Handle(AIS_InteractiveObject)> overlays_;
     const DecompositionCandidate* candidate_ = nullptr;
     ViewerReviewContext review_;
     std::string selected_id_;
     std::string pending_selected_;
-    std::function<void(const std::string&)> on_selection_;
+    std::function<void(const std::string&, bool)> on_selection_;
+    std::set<std::string> selected_group_;
     Drag drag_ = Drag::none;
     Presentation presentation_ = Presentation::opaque_overview;
     QPoint press_;
@@ -1012,6 +1074,8 @@ public:
         assembly_layout->addWidget(model_search_);
         tree_ = new QTreeWidget(assembly);
         tree_->setObjectName(QStringLiteral("modelStatusTree"));
+        if (controller_.review().kind.empty() && !decision_callback_)
+            tree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
         tree_->setHeaderLabels({QStringLiteral("Shape"), QStringLiteral("Status")});
         tree_->setMinimumWidth(0);
         tree_->setUniformRowHeights(true);
@@ -1019,6 +1083,22 @@ public:
         tree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         tree_->setAccessibleName(QStringLiteral("Model hierarchy and status"));
         assembly_layout->addWidget(tree_, 1);
+        fill_bore_button_ = new QPushButton(QStringLiteral("Fill bore…"), assembly);
+        fill_bore_button_->setObjectName(QStringLiteral("fillBoreButton"));
+        fill_bore_button_->setToolTip(QStringLiteral("Select one pipe for a bore fill, or Ctrl-click several pipes to fill a circuit"));
+        assembly_layout->addWidget(fill_bore_button_);
+        connect(fill_bore_button_, &QPushButton::clicked, this, [this]() { fillBore(); });
+        auto* heal = new QPushButton(tr("Heal bore…"), assembly);
+        heal->setObjectName("healBoreButton");
+        heal->setVisible(controller_.review().kind.empty() && !decision_callback_);
+        assembly_layout->addWidget(heal);
+        connect(heal, &QPushButton::clicked, this, [this] { healSelectedBores(); });
+        inventory_button_ = new QPushButton(tr("Material inventory…"), assembly);
+        inventory_button_->setObjectName("materialInventoryButton");
+        assembly_layout->addWidget(inventory_button_);
+        connect(inventory_button_, &QPushButton::clicked, this, [this]() {
+            show_material_inventory(this, session_, document_id_, expected_volumes_, inventory_reference_);
+        });
         search_status_ = new QLabel(assembly);
         search_status_->setProperty("role", "secondary");
         search_status_->setWordWrap(true);
@@ -1106,7 +1186,11 @@ public:
                 });
         connect(job_controller_, &CadJobController::activeChanged, this,
                 [this](bool active) {
-                    if (active) return;
+                    inventory_button_->setEnabled(!active && !residual_review_running_);
+                    if (active) {
+                        fill_bore_button_->setEnabled(false);
+                        return;
+                    }
                     if (fixed_point_running_) {
                         fixed_point_running_ = false;
                         cancel_fixed_point_button_->setEnabled(false);
@@ -1188,18 +1272,20 @@ public:
                     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
                 });
 
-        viewport_->setSelectionCallback([this](const std::string& id) {
-            selected_id_ = id;
-            selectTreeId(id);
+        viewport_->setSelectionCallback([this](const std::string& id, bool toggle) {
+            selectTreeId(id, toggle && tree_->selectionMode() == QAbstractItemView::ExtendedSelection);
             appendHistory("selected " + id);
-            selectionChanged();
         });
         connect(tree_, &QTreeWidget::itemSelectionChanged, this, [this]() {
             const auto selected = tree_->selectedItems();
-            if (selected.empty()) return;
-            selected_id_ = selected.front()->data(0, Qt::UserRole)
-                               .toString().toStdString();
-            viewport_->selectId(selected_id_);
+            std::set<std::string> group;
+            for (auto* item : selected) group.insert(item->data(0, Qt::UserRole).toString().toStdString());
+            if (selected.isEmpty()) selected_id_.clear();
+            else {
+                auto* item = selected.contains(tree_->currentItem()) ? tree_->currentItem() : selected.front();
+                selected_id_ = item->data(0, Qt::UserRole).toString().toStdString();
+            }
+            viewport_->selectId(selected_id_, std::move(group));
             selectionChanged();
         });
 
@@ -1499,6 +1585,7 @@ private:
         reject_button_ = new QPushButton(QStringLiteral("Reject"), panel);
         reject_button_->setObjectName(QStringLiteral("rejectProposalButton"));
         undo_button_ = new QPushButton(QStringLiteral("Undo"), panel);
+        undo_button_->setObjectName(QStringLiteral("undoGeometryButton"));
         first_row->addWidget(accept_button_);
         first_row->addWidget(reject_button_);
         first_row->addWidget(undo_button_);
@@ -1663,6 +1750,7 @@ private:
         preview_button_->show();
         applied_button_->show();
 
+        fill_bore_button_->setVisible(inspection && !decision_callback_);
         if (inspection) {
             accept_button_->hide();
             reject_button_->hide();
@@ -1922,8 +2010,220 @@ private:
         if (selected_row >= 0) candidates_->selectRow(selected_row);
     }
 
+    std::vector<const AnalyzedSolid*> selectedBores() const {
+        if (!controller_.review().kind.empty() || decision_callback_ || residual_review_running_
+            || fixed_point_running_ || (job_controller_ && job_controller_->active())) return {};
+        const auto& report = last_report(session_);
+        if ((!report.document_id.empty() && report.document_id != document_id_) ||
+            report.document_revision != document_revision(session_, document_id_)) return {};
+        std::vector<const AnalyzedSolid*> hosts;
+        std::set<std::string> seen;
+        for (const auto* item : tree_->selectedItems()) {
+            const auto id = item->data(0, Qt::UserRole).toString().toStdString();
+            const auto solid = std::find_if(report.solids.begin(), report.solids.end(),
+                [&](const auto& s) { return id_matches(s.id, id); });
+            if (solid == report.solids.end() || !solid->topology.pipe_annulus.candidate
+                || solid->topology.pipe_annulus.ports.size() != 2 || solid->component_instance_id.empty()
+                || !seen.insert(solid->component_instance_id).second) return {};
+            for (const auto& region : report.derived_regions)
+                if (std::find(region.host_components.begin(), region.host_components.end(),
+                              solid->component_instance_id) != region.host_components.end()) return {};
+            hosts.push_back(&*solid);
+        }
+        return hosts;
+    }
+
+    void fillBore() {
+        const auto selected = selectedBores();
+        if (selected.empty()) return;
+        const bool network = selected.size() > 1;
+        const auto revision = document_revision(session_, document_id_);
+        ViewerReviewContext fill;
+        if (!review_bore_fill(this, session_, document_id_, selected, last_report(session_),
+                              fill.medium_request, fill.new_fluid_material,
+                [this](const MediumGenerationProposal* proposal) {
+                    ViewerReviewContext preview;
+                    if (proposal) {
+                        preview.has_medium = true;
+                        preview.medium_proposal = *proposal;
+                    }
+                    viewport_->showReviewOverlays(preview);
+                })) return;
+        if (document_revision(session_, document_id_) != revision) {
+            QMessageBox::information(this, tr("Geometry changed"), tr("Preview the fill again on the current revision."));
+            return;
+        }
+        fill.action = "apply_contained_medium";
+        fill.has_medium = true;
+        fill.target_id = selected_id_;
+        fill.audit.actor = "human";
+        fill.audit.approval_mode = "manual";
+        fill.audit.proposal_id = fill.medium_request.id;
+        fill.audit.rationale = network ? "Reviewed circuit connections, boundaries and certified volume"
+                                       : "Full bore capped at both selected pipe ends";
+        const auto circuit_id = fill.medium_request.id;
+        ViewerController manual(session_, document_id_, std::move(fill));
+        const ViewerAction result = manual.accept_active();
+        applyAction(result);
+        if (!result.ok) {
+            const auto& diagnostics = last_report(session_).diagnostics;
+            const auto cause = std::find_if(diagnostics.rbegin(), diagnostics.rend(),
+                [](const Diagnostic& d) { return d.severity == DiagnosticSeverity::error; });
+            QMessageBox::warning(this, tr("Fill failed"), cause == diagnostics.rend()
+                ? tr("See the geometry diagnostics.") : QString::fromStdString(cause->message));
+            return;
+        }
+        inspection_has_mutation_ = true;
+        undo_button_->show();
+        if (tree_->currentItem()) tree_->currentItem()->setExpanded(true);
+        appendHistory(network ? "Filled circuit " + circuit_id : "Filled bore of " + selected_id_);
+    }
+
+    void healSelectedBores() {
+        if (!controller_.review().kind.empty() || decision_callback_ || residual_review_running_
+            || fixed_point_running_ || (job_controller_ && job_controller_->active())) return;
+        const auto revision = document_revision(session_, document_id_);
+        const auto& report = last_report(session_);
+        if (report.document_revision != revision || report.document_id != document_id_) return;
+        const auto selection = tree_->selectedItems();
+        if (selection.empty() || selection.size() > 2) {
+            QMessageBox::information(this, tr("Heal bore"), tr("Select one or two host solids in the assembly tree."));
+            return;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("Heal bore in host solids"));
+        dialog.resize(540, 420);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* form = new QFormLayout;
+        layout->addLayout(form);
+        std::vector<QComboBox*> walls;
+        std::set<std::string> host_ids;
+        for (const auto* item : selection) {
+            const auto id = item->data(0, Qt::UserRole).toString().toStdString();
+            auto* wall = new QComboBox(&dialog);
+            for (const auto& face : report.faces) {
+                if (!id.empty() && id_matches(face.solid_id, id) && face.surface_type == "cylinder") {
+                    wall->addItem(QString::fromStdString(face.id), QString::fromStdString(face.id));
+                    host_ids.insert(face.solid_id);
+                }
+            }
+            if (!wall->count()) {
+                QMessageBox::information(this, tr("Heal bore"), tr("Each selected host must have a cylindrical wall."));
+                return;
+            }
+            if (wall->count() > 1) wall->setCurrentIndex(-1);
+            wall->setPlaceholderText(tr("Select a cylindrical bore face"));
+            form->addRow(QString::fromStdString(id), wall);
+            walls.push_back(wall);
+        }
+        auto* hardware = new QComboBox(&dialog);
+        hardware->setObjectName("healingHardware");
+        hardware->addItem(tr("Empty bore"), QString());
+        for (const auto& solid : report.solids) {
+            if (host_ids.count(solid.id) || solid.id.find("solid:") == std::string::npos) continue;
+            hardware->addItem(QString::fromStdString(solid.id + " " + solid.name),
+                              QString::fromStdString(solid.id));
+        }
+        form->addRow(tr("Hardware to remove"), hardware);
+        auto* budget = new QLineEdit(&dialog);
+        budget->setObjectName("healingDocumentBudget");
+        budget->setPlaceholderText(tr("Enter a percentage, e.g. 5%"));
+        form->addRow(tr("Document volume budget"), budget);
+        auto* body_budget = new QLineEdit(&dialog);
+        body_budget->setObjectName("healingBodyBudget");
+        body_budget->setPlaceholderText(tr("Defaults to the document percentage"));
+        form->addRow(tr("Per-body volume budget"), body_budget);
+        auto* details = new QPlainTextEdit(&dialog);
+        details->setReadOnly(true);
+        layout->addWidget(details, 1);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
+        auto* preview = buttons->addButton(tr("Preview healing"), QDialogButtonBox::ActionRole);
+        auto* apply = buttons->addButton(tr("Apply healing"), QDialogButtonBox::AcceptRole);
+        preview->setObjectName("previewHealing");
+        apply->setObjectName("applyHealing");
+        layout->addWidget(buttons);
+        apply->setEnabled(false);
+        const auto edited = [&] {
+            if (apply->isEnabled()) viewport_->showBoreHealing({});
+            apply->setEnabled(false);
+            details->clear();
+        };
+        for (auto* wall : walls) connect(wall, &QComboBox::currentIndexChanged, &dialog, edited);
+        connect(hardware, &QComboBox::currentIndexChanged, &dialog, edited);
+        connect(budget, &QLineEdit::textChanged, &dialog, edited);
+        connect(body_budget, &QLineEdit::textChanged, &dialog, edited);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        BoreHealingRequest request;
+        ApproximationPolicy policy;
+        const auto explanation = [this](const BoreHealingResult& result) {
+            return result.diagnostics.empty() ? tr("The trial could not be certified.")
+                : QString::fromStdString(result.diagnostics.front().message);
+        };
+        connect(preview, &QPushButton::clicked, &dialog, [&] {
+            edited();
+            double limit = 0.0;
+            if (!parse_approximation_percent(budget->text().trimmed().toStdString(), &limit)) {
+                details->setPlainText(tr("Enter a volume budget as a percentage."));
+                return;
+            }
+            double body_limit = limit;
+            const auto body_text = body_budget->text().trimmed();
+            if (!body_text.isEmpty() && !parse_approximation_percent(body_text.toStdString(), &body_limit)) {
+                details->setPlainText(tr("Enter the per-body budget as a percentage."));
+                return;
+            }
+            request = {revision, {}, hardware->currentData().toString().toStdString()};
+            for (auto* wall : walls)
+                request.bore_face_ids.push_back(wall->currentData().toString().toStdString());
+            policy.enabled = true;
+            policy.require_containment_preservation = false;
+            policy.require_topology_preservation = request.hardware_id.empty();
+            policy.max_global_changed_volume_fraction = policy.max_global_added_volume_fraction =
+                policy.max_global_removed_volume_fraction = limit;
+            policy.max_body_changed_volume_fraction = policy.max_action_changed_volume_fraction =
+                policy.max_body_added_volume_fraction = policy.max_body_removed_volume_fraction = body_limit;
+            BoreHealingVisuals visuals;
+            const auto result = preview_bore_healing(session_, document_id_, request, policy, visuals);
+            if (!result.ok) {
+                details->setPlainText(explanation(result));
+                return;
+            }
+            QString text;
+            for (const auto& change : result.changes) {
+                text += tr("%1 · material %2 · +%3 / −%4\n")
+                    .arg(QString::fromStdString(change.solid_id)).arg(change.material_id)
+                    .arg(change.added_volume, 0, 'g', 8).arg(change.removed_volume, 0, 'g', 8);
+            }
+            text += tr("Clearance filled %1 (model units cubed)\n").arg(result.clearance_volume);
+            const auto stats = [this](const std::optional<AleaHandoffSummary>& counts) {
+                return counts ? tr("%1 cells, %2 surfaces").arg(counts->cell_count).arg(counts->surface_count)
+                              : tr("unavailable");
+            };
+            text += tr("Before CSG build · %1\nAfter CSG build · %2").arg(stats(result.before), stats(result.after));
+            text += tr("\nCyan and amber show each host's fill. Red marks the selected hardware.");
+            details->setPlainText(text);
+            viewport_->showBoreHealing(std::move(visuals));
+            apply->setEnabled(true);
+        });
+        const bool accepted = dialog.exec() == QDialog::Accepted && apply->isEnabled();
+        if (apply->isEnabled()) viewport_->showBoreHealing({});
+        if (!accepted) return;
+        const auto result = heal_bores(session_, document_id_, request, policy, true);
+        if (!result.ok) {
+            QMessageBox::warning(this, tr("Healing failed"), explanation(result));
+            return;
+        }
+        inspection_has_mutation_ = true;
+        undo_button_->show();
+        current_entries_ = collect_view_entries(session_, document_id_);
+        setDisplayState(DisplayState::applied);
+        selectionChanged();
+        appendHistory("Healed cylindrical bore in selected hosts");
+    }
+
     void refreshGeometry() {
-        current_entries_ = collect_view_entries(session_);
+        current_entries_ = collect_view_entries(session_, document_id_);
         if (before_entries_.empty()) before_entries_ = current_entries_;
         refreshDisplayedGeometry();
     }
@@ -1953,13 +2253,22 @@ private:
             if (!focused.empty()) entries = std::move(focused);
             else focused_initial_display_ = false;
         }
+        const QSignalBlocker rebuilding(tree_);
         tree_->clear();
         auto* root = new QTreeWidgetItem(tree_,
             {QString::fromStdString(document_id_), QStringLiteral("Document")});
         std::map<std::string, QTreeWidgetItem*> source_nodes;
+        std::map<std::string, QTreeWidgetItem*> circuit_nodes;
         for (const SolidViewEntry& entry : entries) {
             QTreeWidgetItem* parent = root;
-            if (!entry.source_solid_id.empty()) {
+            if (!entry.circuit_id.empty()) {
+                auto& circuit = circuit_nodes[entry.circuit_id];
+                if (!circuit) {
+                    circuit = new QTreeWidgetItem(root, {QString::fromStdString(entry.circuit_id), tr("Circuit")});
+                    circuit->setExpanded(true);
+                }
+                parent = circuit;
+            } else if (!entry.source_solid_id.empty()) {
                 auto found = source_nodes.find(entry.source_solid_id);
                 if (found == source_nodes.end()) {
                     found = source_nodes.emplace(entry.source_solid_id,
@@ -1977,6 +2286,7 @@ private:
                 entry_status += QStringLiteral(" · OVERLAP");
             auto* item = new QTreeWidgetItem(parent, {label, entry_status});
             item->setData(0, Qt::UserRole, QString::fromStdString(entry.shape_id));
+            if (entry.source_solid_id.empty()) source_nodes.emplace(entry.shape_id, item);
             item->setToolTip(0, label);
             item->setToolTip(1, entry_status);
         }
@@ -2074,7 +2384,7 @@ private:
             .toString().toStdString());
     }
 
-    void selectTreeId(const std::string& id) {
+    void selectTreeId(const std::string& id, bool toggle = false) {
         if (id.empty()) return;
         const auto items = tree_->findItems(QStringLiteral("*"),
             Qt::MatchWildcard | Qt::MatchRecursive, 0);
@@ -2082,7 +2392,7 @@ private:
             const std::string item_id = item->data(0, Qt::UserRole)
                                             .toString().toStdString();
             if (id_matches(item_id, id)) {
-                tree_->setCurrentItem(item);
+                tree_->setCurrentItem(item, 0, toggle ? QItemSelectionModel::Toggle : QItemSelectionModel::ClearAndSelect);
                 return;
             }
         }
@@ -2112,6 +2422,11 @@ private:
     void updateDecompositionActionState() {
         if (!run_fixed_point_button_ || !review_residual_button_) return;
         const std::string& kind = controller_.review().kind;
+        inventory_button_->setEnabled(!residual_review_running_ && !fixed_point_running_
+                                      && (!job_controller_ || !job_controller_->active()));
+        const auto bores = selectedBores();
+        fill_bore_button_->setEnabled(!bores.empty());
+        fill_bore_button_->setText(tree_->selectedItems().size() > 1 ? tr("Fill circuit…") : tr("Fill bore…"));
         if (kind != "decomposition" && !kind.empty()) return;
 
         const std::size_t unresolved = unresolvedShapeCount();
@@ -2157,7 +2472,7 @@ private:
             const bool visible = include_children || visible_child;
             item->setHidden(!visible);
             if (!query.isEmpty() && visible_child) item->setExpanded(true);
-            if (visible && item->childCount() == 0) ++matches;
+            if (visible && item->data(0, Qt::UserRole).isValid()) ++matches;
             return visible;
         };
         for (int i = 0; i < tree_->topLevelItemCount(); ++i)
@@ -2536,6 +2851,7 @@ private:
     void runFixedPoint() {
         if (fixed_point_running_) return;
         fixed_point_running_ = true;
+        fill_bore_button_->setEnabled(false);
         job_highlights_.clear();
         active_job_target_.clear();
         pending_terminal_event_ = {};
@@ -2609,7 +2925,7 @@ private:
         candidates_->hide();
         accept_button_->setEnabled(false);
         reject_button_->setEnabled(false);
-        current_entries_ = collect_view_entries(session_);
+        current_entries_ = collect_view_entries(session_, document_id_);
         display_state_ = DisplayState::applied;
         before_button_->setChecked(false);
         preview_button_->setChecked(false);
@@ -2651,6 +2967,8 @@ private:
             return;
         }
         residual_review_running_ = true;
+        inventory_button_->setEnabled(false);
+        fill_bore_button_->setEnabled(false);
         review_residual_button_->setEnabled(false);
         run_fixed_point_button_->setEnabled(false);
         fixed_point_progress_->setRange(0, 0);
@@ -2690,6 +3008,7 @@ private:
                                 const std::string& error) {
         residual_review_running_ = false;
         residual_review_thread_.clear();
+        updateDecompositionActionState();
         review_residual_button_->setEnabled(true);
         run_fixed_point_button_->setEnabled(true);
         fixed_point_progress_->setRange(0, 1);
@@ -2736,6 +3055,7 @@ private:
             refreshGeometry();
             setDisplayState(DisplayState::applied);
         }
+        updateDecompositionActionState();
         updateDetails();
     }
 
@@ -2937,7 +3257,7 @@ private:
                     + error.what());
             }
             undo_button_->setText(QStringLiteral("Undo"));
-            current_entries_ = collect_view_entries(session_);
+            current_entries_ = collect_view_entries(session_, document_id_);
             display_state_ = DisplayState::before;
             refreshGeometry();
             setDisplayState(DisplayState::before);
@@ -3187,7 +3507,7 @@ private:
                         removal_base_revision_);
                 }
             }
-            current_entries_ = collect_view_entries(session_);
+            current_entries_ = collect_view_entries(session_, document_id_);
             display_state_ = DisplayState::applied;
             before_button_->setChecked(false);
             preview_button_->setChecked(false);
@@ -3445,6 +3765,10 @@ private:
     QPushButton* accept_button_ = nullptr;
     QPushButton* reject_button_ = nullptr;
     QPushButton* undo_button_ = nullptr;
+    QPushButton* fill_bore_button_ = nullptr;
+    QPushButton* inventory_button_ = nullptr;
+    ExpectedVolumes expected_volumes_;
+    QString inventory_reference_;
     QPushButton* run_fixed_point_button_ = nullptr;
     QPushButton* cancel_fixed_point_button_ = nullptr;
     QPushButton* review_residual_button_ = nullptr;
@@ -3535,11 +3859,8 @@ bool edit_medium_request(QWidget* parent,
         }
     }
 
-    // Network requests are normally authored by the project policy/agent
-    // because reciprocal occurrence-qualified peer IDs are cumbersome to
-    // recreate safely in a two-column widget. Preserve the typed request and
-    // provide a certificate gate instead of silently collapsing it to the
-    // first host (the v1 editor's former behaviour).
+    // The queue reviews an existing network request with all its host and peer IDs.
+    // The inspection workspace provides the port editor for creating a circuit.
     if (request->host_component_ids.size() > 1) {
         *certified = propose_contained_medium(
             session, document_id, *request, ReportIdMode::local);
@@ -6919,7 +7240,8 @@ int run_qt_viewer_command(Session& session,
 
 int run_qt_decision_widget_smoke(Session& session,
                                  const std::string& step_path,
-                                 const std::string& document_id) {
+                                 const std::string& document_id,
+                                 std::function<int(QMainWindow&, const std::function<bool()>&)> exercise) {
     int argc = 1;
     char app_name[] = "csgify-qt-widget-smoke";
     char* argv[] = {app_name, nullptr};
@@ -6954,11 +7276,14 @@ int run_qt_decision_widget_smoke(Session& session,
         if (!viewport) return fail("native viewport not found");
         window.resize(1100, 760);
         application.processEvents();
+        if (exercise) return exercise(window, [&] { return viewport->dumpPng(native_capture); });
         if (!viewport->dumpPng(native_capture))
             return fail("native viewport capture failed");
         window.close();
         return EXIT_SUCCESS;
     }
+
+    if (exercise) return exercise(window, {});
 
     // Optional real-widget layout captures. Keep the native OCCT surface
     // hidden: offscreen Qt has no X11/OpenGL drawable for it.

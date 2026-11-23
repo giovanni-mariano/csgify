@@ -359,8 +359,8 @@ struct DecompositionCandidate {
     std::string target_id;
     // For face-derived candidates (tool_kind starts with `face_` or
     // `torus_axis_plane`) this points to an existing face id on the
-    // target solid/piece. For synthetic-plane candidates (tool_kind
-    // `bbox_plane_x|y|z`) source_face_id is empty and the geometry is
+    // target solid/piece. For planes derived from a miter joint or bounding
+    // box, source_face_id is empty and the geometry is
     // carried by plane_origin / plane_normal below.
     std::string source_face_id;
     std::string source_face_label;
@@ -672,6 +672,9 @@ struct ConversionOptions {
     // genuine union that cannot be reduced to one half-space intersection is
     // split into separate output cells.
     bool split_union_cells = true;
+    // Keep the original CAD partition when testing whether a merge changes
+    // the written region. The fragments can still be emitted as one cell.
+    bool coalesce_fragments = true;
     // Dimensionless conservation guard shared by directed planar/face/plane
     // decomposition. A split that exceeds it is rejected before mutation.
     double decomposition_relative_volume_tolerance = 1.0e-6;
@@ -731,6 +734,9 @@ struct ConversionOptions {
     std::string unit_override;        // assert the source unit (no rescale)
     double unit_scale_to_mm_override = 0.0;  // assert scale (no rescale)
     std::string normalize_to_unit;    // actually rescale geometry to this unit
+    std::string material_map_path;
+    std::string repair_solid_id;
+    double repair_max_tolerance = 0.0; // zero uses linear_tolerance
 };
 
 // One detected pair of overlapping solids. Reported by the analyze

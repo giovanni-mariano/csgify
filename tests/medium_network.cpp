@@ -1,4 +1,5 @@
 #include "engine_model.hpp"
+#include "material_inventory.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -130,6 +131,17 @@ int main() {
     assert(partial_model.cad_boolean_bodies.size() == 2);
     assert(partial_model.cad_boolean_bodies[0].material_id == 7);
     assert(partial_model.cad_boolean_bodies[1].material_id == 8);
+
+    const auto inventory = csgify::measure_material_inventory(partial_model, options);
+    for (const auto material : {7, 8}) {
+        const auto& total = inventory.at({material, ""});
+        const auto& circuit = inventory.at({material, partial.id});
+        const auto volume = material == 7 ? partitioned.certificate.liquid_volume
+                                          : partitioned.certificate.gas_volume;
+        assert(std::abs(total.modeled_cm3 * 1000 - volume) < volume * 1e-8);
+        assert(total.modeled_cm3 == circuit.modeled_cm3);
+        assert(circuit.assignments.at("Generated medium") == 1);
+    }
 
     // A genuine curved elbow: the seed identifies the lumen-side toroidal
     // wall. The extractor must stop at the two annular end faces, cap the

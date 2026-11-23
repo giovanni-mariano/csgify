@@ -6,9 +6,12 @@ objects.
 
 ## Contract
 
-`csgify.alea-handoff` version 1.0 contains:
+`csgify.alea-handoff` version 1.1 contains:
 
 - producer, libalea, source, policy, and contract digests;
+- source and Alea length scales in millimeters per unit. For CAD conversion,
+  Alea geometry uses centimeters. CAD report volumes and sidecar placements
+  use the source model's working units;
 - negotiated public capabilities;
 - final Alea cell, surface, universe, fill, transform, material, and expression
   identities;

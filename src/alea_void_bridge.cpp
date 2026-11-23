@@ -20,6 +20,17 @@ void set_error(std::string* error, const std::string& message) {
     if (error) *error = message;
 }
 
+BBox scale_bounds(const BBox& bounds, double factor) {
+    return {bounds.xmin * factor, bounds.ymin * factor, bounds.zmin * factor,
+            bounds.xmax * factor, bounds.ymax * factor, bounds.zmax * factor,
+            bounds.valid};
+}
+
+bool valid_source_digest(const std::string& digest) {
+    return digest.size() == 41 && digest.rfind("fnv1a128:", 0) == 0
+        && digest.find_first_not_of("0123456789abcdef", 9) == std::string::npos;
+}
+
 std::string digest_text(const std::string& value) {
     return "fnv1a128:" + fnv1a128_hex(fnv1a128(value.data(), value.size()));
 }
@@ -117,6 +128,9 @@ std::string serialize_impl(const AleaCoverageCertificate& c,
         << "  \"libalea_version\": \"" << json_escape(c.libalea_version) << "\",\n"
         << "  \"handoff_contract_digest\": \""
         << json_escape(c.handoff_contract_digest) << "\",\n"
+        << "  \"source_digest\": \"" << json_escape(c.source_digest) << "\",\n"
+        << "  \"project_id\": \"" << json_escape(c.project_id) << "\",\n"
+        << "  \"source_length_unit_to_mm\": " << c.source_length_unit_to_mm << ",\n"
         << "  \"domain_digest\": \"" << json_escape(c.domain_digest) << "\",\n"
         << "  \"policy_digest\": \"" << json_escape(c.policy_digest) << "\",\n"
         << "  \"certificate_digest\": \""
@@ -131,31 +145,25 @@ std::string serialize_impl(const AleaCoverageCertificate& c,
         << "  \"material_cell_count\": " << c.material_cell_count << ",\n"
         << "  \"intentional_void_cell_count\": "
         << c.intentional_void_cell_count << ",\n"
-        << "  \"graveyard_cell_count\": " << c.graveyard_cell_count << ",\n";
-    if (c.schema_minor >= 1) {
-        out << "  \"fill_instance_count\": " << c.fill_instance_count << ",\n"
-            << "  \"reused_universe_count\": " << c.reused_universe_count << ",\n"
-            << "  \"estimated_duplicated_cells_avoided\": "
-            << c.estimated_duplicated_cells_avoided << ",\n";
-    }
-    out
+        << "  \"graveyard_cell_count\": " << c.graveyard_cell_count << ",\n"
+        << "  \"fill_instance_count\": " << c.fill_instance_count << ",\n"
+        << "  \"reused_universe_count\": " << c.reused_universe_count << ",\n"
+        << "  \"estimated_duplicated_cells_avoided\": "
+        << c.estimated_duplicated_cells_avoided << ",\n"
         << "  \"source_overlap_count\": " << c.source_overlap_count << ",\n"
         << "  \"source_overlap_unknown_count\": "
-        << c.source_overlap_unknown_count << ",\n";
-    if (c.schema_minor >= 1) {
-        out << "  \"source_overlaps\": [";
-        for (std::size_t i = 0; i < c.source_overlaps.size(); ++i) {
-            if (i) out << ',';
-            const AleaSourceOverlapEvidence& overlap = c.source_overlaps[i];
-            out << "{\"component_a\":\"" << json_escape(overlap.component_a)
-                << "\",\"component_b\":\"" << json_escape(overlap.component_b)
-                << "\",\"intersection_volume\":" << overlap.intersection_volume
-                << ",\"minimum_component_fraction\":"
-                << overlap.minimum_component_fraction << '}';
-        }
-        out << "],\n";
+        << c.source_overlap_unknown_count << ",\n"
+        << "  \"source_overlaps\": [";
+    for (std::size_t i = 0; i < c.source_overlaps.size(); ++i) {
+        if (i) out << ',';
+        const AleaSourceOverlapEvidence& overlap = c.source_overlaps[i];
+        out << "{\"component_a\":\"" << json_escape(overlap.component_a)
+            << "\",\"component_b\":\"" << json_escape(overlap.component_b)
+            << "\",\"intersection_volume\":" << overlap.intersection_volume
+            << ",\"minimum_component_fraction\":"
+            << overlap.minimum_component_fraction << '}';
     }
-    out
+    out << "],\n"
         << "  \"exact_checks_performed\": " << c.exact_checks_performed << ",\n"
         << "  \"structural_exact_complement\": "
         << (c.structural_exact_complement ? "true" : "false") << ",\n"
@@ -225,6 +233,7 @@ bool sample_complete_coverage(alea_system_t* system,
                               AleaCoverageEvidence* evidence,
                               std::string* error) {
     const std::size_t n = policy.coverage_samples_per_axis;
+    evidence->method = "deterministic_offset_lattice";
     evidence->samples_per_axis = n;
     if (n == 0) return true;
     if (policy.max_coverage_hits == 0) {
@@ -236,15 +245,20 @@ bool sample_complete_coverage(alea_system_t* system,
     std::vector<std::uint64_t> parents(policy.max_coverage_hits);
     std::vector<std::uint8_t> owners(policy.max_coverage_hits);
     const BBox& b = domain.bounds;
+    // Use a fixed interior offset for each axis. Sampling the center of every
+    // stratum would repeatedly land on shared partition faces of symmetric CAD.
+    const double offset_x = 1.0 / std::sqrt(2.0);
+    const double offset_y = 1.0 / std::sqrt(3.0);
+    const double offset_z = 1.0 / std::sqrt(5.0);
     for (std::size_t iz = 0; iz < n; ++iz) {
         for (std::size_t iy = 0; iy < n; ++iy) {
             for (std::size_t ix = 0; ix < n; ++ix) {
                 const double x = b.xmin + (b.xmax - b.xmin)
-                    * (static_cast<double>(ix) + 0.5) / static_cast<double>(n);
+                    * (static_cast<double>(ix) + offset_x) / static_cast<double>(n);
                 const double y = b.ymin + (b.ymax - b.ymin)
-                    * (static_cast<double>(iy) + 0.5) / static_cast<double>(n);
+                    * (static_cast<double>(iy) + offset_y) / static_cast<double>(n);
                 const double z = b.zmin + (b.zmax - b.zmin)
-                    * (static_cast<double>(iz) + 0.5) / static_cast<double>(n);
+                    * (static_cast<double>(iz) + offset_z) / static_cast<double>(n);
                 const int retained = alea_find_all_cells_coverage_chain(
                     system, x, y, z, hits.data(), occurrences.data(),
                     parents.data(), hits.size());
@@ -316,7 +330,8 @@ std::string alea_void_policy_digest(const AleaVoidPolicy& p) {
         << p.probes_per_axis << '|' << p.requested_workers << '|'
         << p.max_parallel_scratch_bytes << '|' << p.parallel_frontier_depth
         << '|' << p.merge << '|' << p.add_graveyard << '|'
-        << p.coverage_samples_per_axis << '|' << p.max_coverage_hits;
+        << p.coverage_samples_per_axis << '|' << p.max_coverage_hits
+        << "|deterministic_offset_lattice";
     return digest_text(out.str());
 }
 
@@ -324,20 +339,22 @@ AleaVoidDomain default_alea_void_domain(const ConversionReport& report,
                                         double margin_fraction) {
     AleaVoidDomain domain;
     BBox bounds;
-    for (const AnalyzedSolid& solid : report.solids) {
-        if (!solid.bbox.valid) continue;
+    const auto include = [&](const BBox& body) {
+        if (!body.valid) return;
         if (!bounds.valid) {
-            bounds = solid.bbox;
-        } else {
-            bounds.xmin = std::min(bounds.xmin, solid.bbox.xmin);
-            bounds.ymin = std::min(bounds.ymin, solid.bbox.ymin);
-            bounds.zmin = std::min(bounds.zmin, solid.bbox.zmin);
-            bounds.xmax = std::max(bounds.xmax, solid.bbox.xmax);
-            bounds.ymax = std::max(bounds.ymax, solid.bbox.ymax);
-            bounds.zmax = std::max(bounds.zmax, solid.bbox.zmax);
+            bounds = body;
+            return;
         }
-        bounds.valid = true;
-    }
+        bounds.xmin = std::min(bounds.xmin, body.xmin);
+        bounds.ymin = std::min(bounds.ymin, body.ymin);
+        bounds.zmin = std::min(bounds.zmin, body.zmin);
+        bounds.xmax = std::max(bounds.xmax, body.xmax);
+        bounds.ymax = std::max(bounds.ymax, body.ymax);
+        bounds.zmax = std::max(bounds.zmax, body.zmax);
+    };
+    for (const AnalyzedSolid& solid : report.solids) include(solid.bbox);
+    for (const AnalyzedDecomposedPiece& piece : report.decomposed_pieces)
+        include(piece.bbox);
     if (bounds.valid) {
         const double dx = bounds.xmax - bounds.xmin;
         const double dy = bounds.ymax - bounds.ymin;
@@ -378,7 +395,8 @@ AleaVoidDomain default_alea_void_domain(const AleaHandoffManifest& handoff,
         bounds.xmin -= margin; bounds.ymin -= margin; bounds.zmin -= margin;
         bounds.xmax += margin; bounds.ymax += margin; bounds.zmax += margin;
     }
-    domain.bounds = bounds;
+    domain.bounds = scale_bounds(bounds, handoff.geometry_length_unit_to_mm
+                                        / handoff.source_length_unit_to_mm);
     return domain;
 }
 
@@ -388,16 +406,30 @@ bool generate_alea_domain_voids(alea_system_t* system,
                                 const AleaVoidDomain& domain,
                                 const AleaVoidPolicy& policy,
                                 AleaCoverageCertificate* certificate,
-                                std::string* error) {
+                                std::string* error,
+                                const std::string& project_id) {
     if (!system || !certificate || !valid_bounds(domain.bounds)
         || domain.domain_id.empty() || policy.max_depth < 0
-        || policy.probes_per_axis <= 0) {
+        || policy.probes_per_axis < 2 || !std::isfinite(policy.min_size)
+        || policy.min_size < 0.0) {
         set_error(error, "invalid Alea void bridge argument or finite domain");
         return false;
     }
     std::string handoff_error;
     if (!validate_alea_handoff_manifest(handoff, &handoff_error)) {
         set_error(error, "invalid Alea handoff: " + handoff_error);
+        return false;
+    }
+    if (!valid_source_digest(handoff.source_digest)) {
+        set_error(error, "Alea coverage requires a valid source STEP digest");
+        return false;
+    }
+    const double factor = handoff.source_length_unit_to_mm
+        / handoff.geometry_length_unit_to_mm;
+    AleaVoidDomain geometry_domain = domain;
+    geometry_domain.bounds = scale_bounds(domain.bounds, factor);
+    if (!valid_bounds(geometry_domain.bounds)) {
+        set_error(error, "modeled domain cannot be expressed in Alea length units");
         return false;
     }
     AleaBridgeRequirements requirements;
@@ -413,6 +445,9 @@ bool generate_alea_domain_voids(alea_system_t* system,
     result.producer_version = "0.1.0";
     result.libalea_version = alea_version();
     result.handoff_contract_digest = handoff.contract_digest;
+    result.source_digest = handoff.source_digest;
+    result.source_length_unit_to_mm = handoff.source_length_unit_to_mm;
+    result.project_id = project_id;
     result.domain = domain;
     result.domain_digest = alea_void_domain_digest(domain);
     result.policy_digest = alea_void_policy_digest(policy);
@@ -437,8 +472,10 @@ bool generate_alea_domain_voids(alea_system_t* system,
     result.source_overlap_count = std::max(
         source_report.overlaps.size(),
         source_report.mcnp_geometry_safety.overlap_count);
-    result.source_overlap_unknown_count =
-        source_report.mcnp_geometry_safety.overlap_unknown_count;
+    result.source_overlap_unknown_count = std::max<std::size_t>(
+        source_report.mcnp_geometry_safety.overlap_unknown_count,
+        std::count_if(source_report.diagnostics.begin(), source_report.diagnostics.end(),
+            [](const Diagnostic& value) { return value.code == "overlap_unknown"; }));
     for (const SolidOverlap& overlap : source_report.overlaps) {
         result.source_overlaps.push_back({overlap.solid_a_id,
             overlap.solid_b_id, overlap.intersection_volume,
@@ -449,15 +486,15 @@ bool generate_alea_domain_voids(alea_system_t* system,
     alea_void_options_t options;
     alea_void_options_init(&options);
     options.max_depth = policy.max_depth;
-    options.min_size = policy.min_size;
+    if (policy.min_size > 0.0) options.min_size = policy.min_size * factor;
     options.probes_per_axis = policy.probes_per_axis;
     options.requested_workers = policy.requested_workers;
     options.max_parallel_scratch_bytes = policy.max_parallel_scratch_bytes;
     options.parallel_frontier_depth = policy.parallel_frontier_depth;
     const alea_bbox_t bounds = {
-        domain.bounds.xmin, domain.bounds.xmax,
-        domain.bounds.ymin, domain.bounds.ymax,
-        domain.bounds.zmin, domain.bounds.zmax,
+        geometry_domain.bounds.xmin, geometry_domain.bounds.xmax,
+        geometry_domain.bounds.ymin, geometry_domain.bounds.ymax,
+        geometry_domain.bounds.zmin, geometry_domain.bounds.zmax,
     };
     void_result_t* generated = alea_void_generate_in_bbox_ex(
         system, &bounds, &options);
@@ -528,6 +565,13 @@ bool generate_alea_domain_voids(alea_system_t* system,
         result.graveyard_cell_count = after_graveyard - before_graveyard;
         collect_cell_ids(system, before_graveyard, after_graveyard,
                          &result.graveyard_cell_ids);
+        if (result.graveyard_cell_ids.size() != 2
+            || result.graveyard_cell_count != 2) {
+            alea_void_free(generated);
+            set_error(error, "could not identify the MCNP void shell and exterior graveyard");
+            *certificate = std::move(result);
+            return false;
+        }
         for (std::size_t index = before_graveyard; index < after_graveyard; ++index) {
             const std::string comment = "csgify:graveyard-domain=" + domain.domain_id;
             if (alea_cell_set_inline_comment(system, static_cast<int>(index),
@@ -549,7 +593,8 @@ bool generate_alea_domain_voids(alea_system_t* system,
     result.structural_exact_complement = true;
     result.limitations.push_back(
         "Void cells are exact analytical complements inside deterministic octree regions; coverage lattice evidence is diagnostic, not a continuum proof of source-cell disjointness.");
-    if (!sample_complete_coverage(system, domain, policy, &result.coverage, error)) {
+    if (!sample_complete_coverage(system, geometry_domain, policy,
+                                  &result.coverage, error)) {
         result.status = AleaCoverageCertificateStatus::failed;
         *certificate = std::move(result);
         return false;
@@ -599,7 +644,7 @@ bool validate_alea_coverage_certificate(
     std::string* error) {
     if (c.schema != kAleaCoverageSchema
         || c.schema_major != kAleaCoverageSchemaMajor
-        || c.schema_minor > kAleaCoverageSchemaMinor) {
+        || c.schema_minor != kAleaCoverageSchemaMinor) {
         set_error(error, "unsupported Alea coverage certificate schema");
         return false;
     }
@@ -607,6 +652,14 @@ bool validate_alea_coverage_certificate(
         || c.handoff_contract_digest.empty() || c.domain_digest.empty()
         || c.policy_digest.empty() || c.certificate_digest.empty()) {
         set_error(error, "Alea coverage certificate has an empty required field");
+        return false;
+    }
+    if (!valid_source_digest(c.source_digest)) {
+        set_error(error, "invalid coverage source STEP digest");
+        return false;
+    }
+    if (!(c.source_length_unit_to_mm > 0.0) || !std::isfinite(c.source_length_unit_to_mm)) {
+        set_error(error, "invalid coverage length unit");
         return false;
     }
     if (c.domain_digest != alea_void_domain_digest(c.domain)) {
@@ -660,13 +713,24 @@ AleaCoverageCertificate parse_alea_coverage_certificate_json(
         if (const JsonValue* value = root->get(key))
             *target = value->as_string();
     };
-    string_field("schema", &c.schema);
-    c.schema_major = json_size(root->get("schema_major"));
-    c.schema_minor = json_size(root->get("schema_minor"));
+    const auto* schema = root->get("schema");
+    const auto* major = root->get("schema_major");
+    const auto* minor = root->get("schema_minor");
+    if (!schema || schema->as_string() != kAleaCoverageSchema
+        || !major || major->as_number(-1) != kAleaCoverageSchemaMajor
+        || !minor || minor->as_number(-1) != kAleaCoverageSchemaMinor)
+        throw std::runtime_error("unsupported Alea coverage certificate schema; regenerate with csgify voids");
     string_field("producer", &c.producer);
     string_field("producer_version", &c.producer_version);
     string_field("libalea_version", &c.libalea_version);
     string_field("handoff_contract_digest", &c.handoff_contract_digest);
+    const auto* project = root->get("project_id");
+    if (!project || project->kind != JsonKind::string)
+        throw std::runtime_error("missing or invalid coverage project identity");
+    c.project_id = project->str;
+    string_field("source_digest", &c.source_digest);
+    const auto* unit = root->get("source_length_unit_to_mm");
+    c.source_length_unit_to_mm = unit ? unit->as_number() : 0.0;
     string_field("domain_digest", &c.domain_digest);
     string_field("policy_digest", &c.policy_digest);
     string_field("certificate_digest", &c.certificate_digest);
@@ -809,10 +873,11 @@ std::vector<AleaCoverageReviewItem> alea_coverage_review_items(
             blocking ? "error" : "info", count, std::move(summary),
             std::move(action), blocking, false});
     };
-    for (std::size_t i = 0; i < c.source_overlaps.size(); ++i) {
-        const AleaSourceOverlapEvidence& overlap = c.source_overlaps[i];
+    for (const auto& overlap : c.source_overlaps) {
         AleaCoverageReviewItem item;
-        item.id = "coverage:source-overlap:" + std::to_string(i + 1);
+        // STEP-local solid IDs can be renumbered by an export.
+        const auto pair = std::minmax(overlap.component_a, overlap.component_b);
+        item.id = "coverage:source-overlap:" + c.source_digest + "/" + pair.first + "/" + pair.second;
         item.category = "overlap";
         item.severity = "error";
         item.count = 1;

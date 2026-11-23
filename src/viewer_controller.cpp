@@ -100,7 +100,8 @@ ViewerAction ViewerController::run_op_(const std::string& op,
         r = apply_surface_replacement_candidate(session_, target, candidate);
     } else if (op == "apply_contained_medium" && review_.has_medium) {
         r = apply_contained_medium(
-            session_, document_id_, review_.medium_request, true);
+            session_, document_id_, review_.medium_request, true,
+            ReportIdMode::scoped, review_.new_fluid_material);
     } else {
         clear_decision_audit_context(session_);
         act.mutated = false;

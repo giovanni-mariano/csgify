@@ -51,6 +51,18 @@ ranked `recognition_candidates`, a selected recognition kind, and a
   violation `progress_ratio` rather than rewarding a cut only because it peels
   a small piece.
 
+For a mitered pipe, the BSP search tries the plane of a shared circular or
+elliptical edge between equal-radius cylindrical faces with non-parallel axes.
+The proposal lists it as `miter_joint_plane`. A sharp hollow elbow can split
+into two exact cylindrical sections in one operation. The split follows the
+existing scoring and geometry certification path, and replay uses the recorded
+plane coordinates.
+
+Before running a planar Boolean trial, BSP bounds the exact B-rep in the
+candidate plane's coordinate frame. It skips trials when the solid is on one
+side within the splitting tolerance. Exhaustive proposals retain these faces
+with a `decomposition_plane_cannot_split` diagnostic.
+
 Emission is pure by default: it validates and emits the prepared model but does
 not launch hidden decomposition. A partial strategy writes its report and
 optional STEP result before returning failure; it is never fed into an

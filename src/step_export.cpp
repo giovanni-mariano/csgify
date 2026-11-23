@@ -17,7 +17,9 @@
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
+#include <DESTEP_Parameters.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <Standard_Failure.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
@@ -182,6 +184,26 @@ void add_named_shape(const Handle(XCAFDoc_ShapeTool)& shape_tool,
     ++(*transferred);
 }
 
+int write_step_document(const Handle(TDocStd_Document)& doc,
+                        const std::string& output_path,
+                        const DESTEP_Parameters* parameters = nullptr) {
+    STEPCAFControl_Writer writer;
+    writer.SetNameMode(true);
+    const bool transferred = parameters
+        ? writer.Transfer(doc, *parameters, STEPControl_AsIs)
+        : writer.Transfer(doc, STEPControl_AsIs);
+    if (!transferred) {
+        std::cerr << "error step_export: document transfer failed\n";
+        return 1;
+    }
+
+    if (writer.Write(output_path.c_str()) != IFSelect_RetDone) {
+        std::cerr << "error step_export: write failed for " << output_path << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 TopoDS_Shape build_synthetic_box(const SyntheticBody& body) {
     if (!body.bbox.valid) return {};
     const gp_Pnt corner(body.bbox.xmin, body.bbox.ymin, body.bbox.zmin);
@@ -335,6 +357,7 @@ int export_step(const CadModel& model, const std::string& output_path,
         XCAFApp_Application::GetApplication();
     application->NewDocument("MDTV-XCAF", doc);
     detail::XcafDocumentGuard document_guard(application, doc);
+    XCAFDoc_DocumentTool::SetLengthUnit(doc, model.length_unit_to_mm / 1000.0);
     Handle(XCAFDoc_ShapeTool) shape_tool =
         XCAFDoc_DocumentTool::ShapeTool(doc->Main());
     if (shape_tool.IsNull()) {
@@ -445,19 +468,35 @@ int export_step(const CadModel& model, const std::string& output_path,
         }
     }
 
-    STEPCAFControl_Writer writer;
-    writer.SetNameMode(true);
-    if (!writer.Transfer(doc, STEPControl_AsIs)) {
-        std::cerr << "error step_export: document transfer failed\n";
-        return 1;
-    }
+    return write_step_document(doc, output_path);
+}
 
-    const IFSelect_ReturnStatus status = writer.Write(output_path.c_str());
-    if (status != IFSelect_RetDone) {
-        std::cerr << "error step_export: write failed for " << output_path << "\n";
+int export_step_shape(const TopoDS_Shape& shape, const std::string& name,
+                      double length_unit_to_mm, const std::string& output_path) {
+    try {
+        CoutSilencer silence_occt_transfer_stats;
+        Handle(TDocStd_Document) doc;
+        const Handle(XCAFApp_Application) application =
+            XCAFApp_Application::GetApplication();
+        application->NewDocument("MDTV-XCAF", doc);
+        detail::XcafDocumentGuard document_guard(application, doc);
+        XCAFDoc_DocumentTool::SetLengthUnit(doc, length_unit_to_mm / 1000.0);
+
+        int transferred = 0;
+        add_named_shape(XCAFDoc_DocumentTool::ShapeTool(doc->Main()),
+                        shape, name, &transferred);
+        if (transferred == 0) {
+            std::cerr << "error step_export: could not add isolated shape\n";
+            return 1;
+        }
+
+        DESTEP_Parameters parameters;
+        parameters.WriteSchema = DESTEP_Parameters::WriteMode_StepSchema_AP242DIS;
+        return write_step_document(doc, output_path, &parameters);
+    } catch (const Standard_Failure& failure) {
+        std::cerr << "error step_export: " << failure.what() << '\n';
         return 1;
     }
-    return 0;
 }
 
 } // namespace csgify

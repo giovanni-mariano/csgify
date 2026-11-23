@@ -79,6 +79,7 @@ ConversionOptions conversion_options_from_lua(lua_State* L, int index) {
     reject_unknown_table_keys(
         L, index,
         {"unit_override", "units", "normalize_to_unit", "normalize_units",
+         "material_map_path", "repair_solid_id", "repair_max_tolerance",
          "unit_scale_to_mm_override", "scale", "linear_tolerance",
          "angular_tolerance", "small_volume_fraction", "small_bbox_fraction",
          "thin_plate_ratio", "long_body_ratio", "heal_shape",
@@ -86,7 +87,7 @@ ConversionOptions conversion_options_from_lua(lua_State* L, int index) {
          "analyze_face_metrics",
          "analyze_fitted_replacements",
          "defer_curved_halfspace_certificates", "try_planar_decomposition",
-         "split_union_cells", "union_decomposed_pieces",
+         "split_union_cells", "union_decomposed_pieces", "coalesce_fragments",
          "decomposition_relative_volume_tolerance",
          "shatter_relative_volume_tolerance",
          "prismatic_max_pieces", "prismatic_max_splitter_calls",
@@ -130,6 +131,9 @@ ConversionOptions conversion_options_from_lua(lua_State* L, int index) {
     take_string("units",        &options.unit_override);
     take_string("normalize_to_unit", &options.normalize_to_unit);
     take_string("normalize_units",   &options.normalize_to_unit);
+    take_string("material_map_path", &options.material_map_path);
+    take_string("repair_solid_id", &options.repair_solid_id);
+    take_double("repair_max_tolerance", &options.repair_max_tolerance);
     take_double("unit_scale_to_mm_override", &options.unit_scale_to_mm_override);
     take_double("scale",                     &options.unit_scale_to_mm_override);
     take_double("linear_tolerance",   &options.linear_tolerance);
@@ -150,6 +154,7 @@ ConversionOptions conversion_options_from_lua(lua_State* L, int index) {
     take_bool("try_planar_decomposition", &options.try_planar_decomposition);
     take_bool("split_union_cells",      &options.split_union_cells);
     take_bool("union_decomposed_pieces", &options.union_decomposed_pieces);
+    take_bool("coalesce_fragments",      &options.coalesce_fragments);
     take_double("shatter_relative_volume_tolerance",
                 &options.shatter_relative_volume_tolerance);
     take_double("decomposition_relative_volume_tolerance",
@@ -1606,12 +1611,26 @@ int l_define_material(lua_State* L) {
         L, define_material(*s->session, document_id, material));
 }
 
+std::optional<NewFluidMaterial> new_fluid_from_lua(lua_State* L) {
+    lua_getfield(L, 3, "new_material_phase");
+    lua_getfield(L, 3, "new_material_density_g_cm3");
+    std::optional<NewFluidMaterial> fluid;
+    if (!lua_isnil(L, -2) || !lua_isnil(L, -1)) {
+        fluid.emplace();
+        fluid->phase = material_phase_from_string(luaL_checkstring(L, -2));
+        fluid->density_g_cm3 = luaL_checknumber(L, -1);
+    }
+    lua_pop(L, 2);
+    return fluid;
+}
+
 int l_propose_contained_medium(lua_State* L) {
     LuaSession* s = check_session(L, 1);
     const char* document_id = luaL_checkstring(L, 2);
     const MediumGenerationRequest request = medium_request_from_lua(L, 3);
     push_medium_generation_proposal_table(
-        L, propose_contained_medium(*s->session, document_id, request));
+        L, propose_contained_medium(*s->session, document_id, request, ReportIdMode::scoped,
+                                    new_fluid_from_lua(L)));
     return 1;
 }
 
@@ -1631,7 +1650,56 @@ int l_apply_contained_medium(lua_State* L) {
     const bool approved = lua_toboolean(L, -1) != 0;
     lua_pop(L, 1);
     return push_command_result_table(L, apply_contained_medium(
-        *s->session, document_id, request, approved));
+        *s->session, document_id, request, approved, ReportIdMode::scoped, new_fluid_from_lua(L)));
+}
+
+int l_heal_bores(lua_State* L) {
+    auto* session = check_session(L, 1)->session.get();
+    const char* document_id = luaL_checkstring(L, 2);
+    luaL_checktype(L, 3, LUA_TTABLE);
+    luaL_checktype(L, 4, LUA_TTABLE);
+    BoreHealingRequest request;
+    const auto revision = luaL_checkinteger(L, 5);
+    if (revision < 0) return luaL_argerror(L, 5, "expected a document revision");
+    request.document_revision = static_cast<std::size_t>(revision);
+    for (std::size_t i = 1; i <= lua_rawlen(L, 3); ++i) {
+        lua_rawgeti(L, 3, static_cast<lua_Integer>(i));
+        request.bore_face_ids.emplace_back(luaL_checkstring(L, -1));
+        lua_pop(L, 1);
+    }
+    lua_getfield(L, 4, "hardware_id");
+    if (!lua_isnil(L, -1)) request.hardware_id = luaL_checkstring(L, -1);
+    lua_pop(L, 1);
+    const auto result = heal_bores(*session, document_id, request,
+        approximation_policy_from_lua(L, 4), lua_toboolean(L, 6));
+    lua_newtable(L);
+    set_boolean_field(L, "ok", result.ok);
+    set_number_field(L, "clearance_volume", result.clearance_volume);
+    if (!result.diagnostics.empty()) {
+        set_string_field(L, "code", result.diagnostics.front().code);
+        set_string_field(L, "message", result.diagnostics.front().message);
+    }
+    lua_newtable(L);
+    lua_Integer index = 1;
+    for (const auto& change : result.changes) {
+        lua_newtable(L);
+        set_string_field(L, "solid_id", change.solid_id);
+        set_integer_field(L, "material_id", change.material_id);
+        set_number_field(L, "added_volume", change.added_volume);
+        set_number_field(L, "removed_volume", change.removed_volume);
+        lua_rawseti(L, -2, index++);
+    }
+    lua_setfield(L, -2, "changes");
+    const auto counts = [&](const char* name, const std::optional<AleaHandoffSummary>& summary) {
+        if (!summary) return;
+        lua_newtable(L);
+        set_integer_field(L, "cell_count", summary->cell_count);
+        set_integer_field(L, "surface_count", summary->surface_count);
+        lua_setfield(L, -2, name);
+    };
+    counts("before", result.before);
+    counts("after", result.after);
+    return 1;
 }
 
 int l_fill_hole(lua_State* L) {
@@ -2151,7 +2219,10 @@ int l_emit(lua_State* L) {
     LuaSession* s = check_session(L, 1);
     const char* document_id = luaL_checkstring(L, 2);
     const char* output_path = luaL_checkstring(L, 3);
-    return push_command_result(L, emit_document(*s->session, document_id, output_path));
+    const bool with_voids = lua_istable(L, 4)
+        && lua_optional_bool(L, 4, "with_voids", false);
+    return push_command_result(L, emit_document(*s->session, document_id,
+        output_path, ReportIdMode::scoped, {}, with_voids));
 }
 
 // s:preprocess_safe_all(doc_id[, opts])
@@ -2318,7 +2389,7 @@ int l_preprocess_safe_all(lua_State* L) {
 
 // s:write_decision_pack(doc_id, output_dir[, opts])
 // Bundles human/agent review packets (preview.html + targets) for the
-// document. opts may carry { target_id, max_packets }. Returns a
+// document. opts may carry { target_id, max_packets, include_step }. Returns a
 // table { ok, packets_written, error }.
 int l_write_decision_pack(lua_State* L) {
     LuaSession* s = check_session(L, 1);
@@ -2328,6 +2399,7 @@ int l_write_decision_pack(lua_State* L) {
     DecisionPackOptions options;
     options.output_dir = out_dir;
     if (lua_gettop(L) >= 4 && lua_istable(L, 4)) {
+        options.include_step = lua_optional_bool(L, 4, "include_step", false);
         lua_getfield(L, 4, "target_id");
         if (lua_isstring(L, -1)) options.target_id = lua_tostring(L, -1);
         lua_pop(L, 1);
@@ -2570,6 +2642,8 @@ void register_session(lua_State* L) {
     lua_setfield(L, -2, "stage_contained_medium_request");
     lua_pushcfunction(L, l_apply_contained_medium);
     lua_setfield(L, -2, "apply_contained_medium");
+    lua_pushcfunction(L, l_heal_bores);
+    lua_setfield(L, -2, "heal_bores");
     lua_pushcfunction(L, l_fill_hole);
     lua_setfield(L, -2, "fill_hole");
     lua_pushcfunction(L, l_remove_solid);

@@ -166,15 +166,15 @@ LocalOverlapCertificate certify_local_neighbour_overlaps(
             ++result.exact_tests;
             double intersection_volume = 0.0;
             try {
-                BRepAlgoAPI_Common common;
-                build_binary_boolean(common, child, entry.shape);
-                if (!common.IsDone()) {
+                const auto common = binary_boolean_shape<BRepAlgoAPI_Common>(
+                    "common", child, entry.shape);
+                if (common.IsNull()) {
                     result.unknown = true;
                     result.failure_code = "local_overlap_unknown";
                     result.conflicting_body_id = entry.id;
                     return finish();
                 }
-                intersection_volume = volume_of(common.Shape());
+                intersection_volume = volume_of(common);
             } catch (...) {
                 result.unknown = true;
                 result.failure_code = "local_overlap_unknown";

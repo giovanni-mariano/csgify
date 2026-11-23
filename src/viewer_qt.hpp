@@ -9,7 +9,10 @@
 #include "csgify/project_store.hpp"
 #include "viewer_controller.hpp"
 
+#include <functional>
 #include <string>
+
+class QMainWindow;
 
 namespace csgify {
 
@@ -30,7 +33,8 @@ int run_qt_viewer_command(Session& session,
 // set, instead open a native viewport, resize it, and save a PNG render.
 int run_qt_decision_widget_smoke(Session& session,
                                  const std::string& step_path,
-                                 const std::string& document_id);
+                                 const std::string& document_id,
+                                 std::function<int(QMainWindow&, const std::function<bool()>&)> exercise = {});
 
 int run_qt_autonomy_queue(Session& session,
                           const std::string& step_path,

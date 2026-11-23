@@ -280,20 +280,6 @@ std::size_t next_metadata_id(const CadModel& model) {
     return static_cast<std::size_t>(maximum + 1);
 }
 
-int transport_material_number(const MaterialDefinition& material) {
-    const std::size_t separator = material.id.find_last_of(':');
-    const std::string digits = separator == std::string::npos
-        ? material.id : material.id.substr(separator + 1);
-    if (digits.empty()) return 0;
-    long long value = 0;
-    for (const char ch : digits) {
-        if (ch < '0' || ch > '9') return 0;
-        value = value * 10 + (ch - '0');
-        if (value > std::numeric_limits<int>::max()) return 0;
-    }
-    return value > 0 ? static_cast<int>(value) : 0;
-}
-
 MediumGenerationProposal propose_pipe_network_medium(
     const CadModel& model,
     const MediumGenerationRequest& request,
@@ -1657,6 +1643,7 @@ bool apply_straight_pipe_medium(
         body.radius = fresh.radius;
         body.top_radius = fresh.top_radius;
         body.role = "contained_medium";
+        body.request_id = fresh.request.id;
         body.host_solid_id = fresh.host_shape_id;
         body.source_solid_id = fresh.host_shape_id;
         body.material_id = transport_material_number(*material);

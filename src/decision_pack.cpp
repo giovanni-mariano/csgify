@@ -2,6 +2,7 @@
 
 #include "engine_internal.hpp"
 #include "engine_model.hpp"
+#include "step_export.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,7 @@ struct TargetInfo {
     double volume = 0.0;
     double area = 0.0;
     std::size_t face_count = 0;
+    std::string cad_body_id;
 };
 
 std::string json_escape(const std::string& value) {
@@ -224,7 +226,7 @@ bool find_target(const ConversionReport& report,
         if (solid.id == target_id) {
             *out = TargetInfo{solid.id, solid.label, solid.name,
                               solid.hierarchy_path, solid.bbox,
-                              solid.volume, 0.0, solid.face_count};
+                              solid.volume, 0.0, solid.face_count, solid.id};
             return true;
         }
     }
@@ -232,7 +234,7 @@ bool find_target(const ConversionReport& report,
         if (face.id == target_id) {
             *out = TargetInfo{face.id, face.label, face.name,
                               face.hierarchy_path, face.bbox,
-                              0.0, face.area, 0};
+                              0.0, face.area, 0, face.solid_id};
             return true;
         }
     }
@@ -240,7 +242,7 @@ bool find_target(const ConversionReport& report,
         if (piece.id == target_id) {
             *out = TargetInfo{piece.id, piece.label, {}, {},
                               piece.bbox, piece.volume, 0.0,
-                              piece.face_count};
+                              piece.face_count, piece.id};
             return true;
         }
     }
@@ -392,7 +394,8 @@ std::string svg_for_request(const DecisionRequest& request,
 std::string manifest_json(const DecisionRequest& request,
                           const TargetInfo& target,
                           const std::string& image_path,
-                          const std::string& overview_path = {}) {
+                          const std::string& overview_path,
+                          const std::string& step_path) {
     std::ostringstream out;
     out << "{\n";
     out << "  \"schema\": \"csgify.decision-pack\",\n";
@@ -419,6 +422,11 @@ std::string manifest_json(const DecisionRequest& request,
         out << "\n";
     }
     out << "  },\n";
+    if (!step_path.empty()) {
+        out << "  \"geometry\": {\"step\": \"" << json_escape(step_path)
+            << "\", \"shape_id\": \"" << json_escape(target.cad_body_id)
+            << "\"},\n";
+    }
     out << "  \"metrics\": [\n";
     for (std::size_t i = 0; i < request.metrics.size(); ++i) {
         const DecisionMetric& metric = request.metrics[i];
@@ -454,7 +462,8 @@ std::string manifest_json(const DecisionRequest& request,
 std::string decision_markdown(const DecisionRequest& request,
                               const TargetInfo& target,
                               const std::string& image_path,
-                              const std::string& overview_path = {}) {
+                              const std::string& overview_path,
+                              const std::string& step_path) {
     std::ostringstream out;
     out << "# " << request.kind << " " << request.target_id << "\n\n";
     out << request.summary << "\n\n";
@@ -466,6 +475,9 @@ std::string decision_markdown(const DecisionRequest& request,
     }
     if (!target.hierarchy_path.empty()) {
         out << "- Hierarchy: `" << target.hierarchy_path << "`\n";
+    }
+    if (!step_path.empty()) {
+        out << "- [Download STEP geometry](" << step_path << ")\n";
     }
     out << "\n![target](" << image_path << ")\n\n";
     if (!overview_path.empty()) {
@@ -491,7 +503,8 @@ std::string decision_markdown(const DecisionRequest& request,
 
 std::string preview_html(const DecisionRequest& request,
                          const std::string& image_path,
-                         const std::string& overview_path = {}) {
+                         const std::string& overview_path,
+                         const std::string& step_path) {
     std::ostringstream out;
     out << "<!doctype html>\n<html><head><meta charset=\"utf-8\">\n";
     out << "<title>" << html_escape(request.id) << "</title>\n";
@@ -504,6 +517,10 @@ std::string preview_html(const DecisionRequest& request,
     out << "<p>" << html_escape(request.summary) << "</p>\n";
     out << "<p><strong>Recommended action:</strong> <code>"
         << html_escape(request.recommended_action) << "</code></p>\n";
+    if (!step_path.empty()) {
+        out << "<p><a href=\"" << html_escape(step_path)
+            << "\">Download STEP geometry</a></p>\n";
+    }
     out << "<img src=\"" << html_escape(image_path) << "\" alt=\"target view\">\n";
     if (!overview_path.empty()) {
         out << "<h2>OCCT overview</h2>\n";
@@ -527,6 +544,10 @@ DecisionPackResult write_decision_packs_impl(const ConversionReport& report,
     DecisionPackResult result;
     if (options.output_dir.empty()) {
         result.error = "output directory is required";
+        return result;
+    }
+    if (options.include_step && !model) {
+        result.error = "a CAD model is required to include STEP geometry";
         return result;
     }
 
@@ -563,8 +584,22 @@ DecisionPackResult write_decision_packs_impl(const ConversionReport& report,
 
         const std::string image_name = "target.svg";
         std::string overview_name;
+        std::string step_name;
         std::string error;
         if (model) {
+            if (options.include_step && !target.cad_body_id.empty()) {
+                TopoDS_Shape shape;
+                step_name = "target.step";
+                const auto step_path = packet_dir / step_name;
+                if (!active_shape_for_id(*model, target.cad_body_id, &shape)
+                    || export_step_shape(shape, target.cad_body_id,
+                                         model->length_unit_to_mm,
+                                         step_path.string()) != 0) {
+                    result.error = "could not write STEP for " + target.cad_body_id
+                        + " to " + step_path.string();
+                    return result;
+                }
+            }
             std::string render_error;
             if (write_occt_overview_png(*model,
                                         packet_dir / "overview.ppm",
@@ -582,16 +617,19 @@ DecisionPackResult write_decision_packs_impl(const ConversionReport& report,
                                 manifest_json(request,
                                               target,
                                               image_name,
-                                              overview_name), &error)
+                                              overview_name,
+                                              step_name), &error)
             || !write_text_file(packet_dir / "decision.md",
                                 decision_markdown(request,
                                                   target,
                                                   image_name,
-                                                  overview_name), &error)
+                                                  overview_name,
+                                                  step_name), &error)
             || !write_text_file(packet_dir / "preview.html",
                                 preview_html(request,
                                              image_name,
-                                             overview_name), &error)) {
+                                             overview_name,
+                                             step_name), &error)) {
             result.error = error;
             return result;
         }

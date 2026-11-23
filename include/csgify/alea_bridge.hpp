@@ -18,7 +18,7 @@ struct ConversionOptions;
 
 inline constexpr const char* kAleaHandoffSchema = "csgify.alea-handoff";
 inline constexpr std::size_t kAleaHandoffSchemaMajor = 1;
-inline constexpr std::size_t kAleaHandoffSchemaMinor = 0;
+inline constexpr std::size_t kAleaHandoffSchemaMinor = 1;
 
 // Capabilities are negotiated before a project job spends time constructing
 // geometry. They describe only public libalea APIs used by the bridge; csgify
@@ -134,6 +134,9 @@ struct AleaHandoffManifest {
     std::string source_digest;
     std::string policy_digest;
     std::string contract_digest;
+    // Geometry bounds use Alea units. Sidecar placements use source CAD units.
+    double source_length_unit_to_mm = 1.0;
+    double geometry_length_unit_to_mm = 1.0;
     AleaBridgeCapabilities capabilities;
     std::vector<AleaCellRecord> cells;
     std::vector<AleaSurfaceRecord> surfaces;
@@ -176,7 +179,8 @@ AleaHandoffManifest make_alea_handoff_manifest(
     const alea_system_t* system,
     const ConversionReport& report,
     std::string source_digest = {},
-    std::string policy_digest = {});
+    std::string policy_digest = {},
+    double geometry_length_unit_to_mm = 0.0);
 
 bool validate_alea_handoff_manifest(const AleaHandoffManifest& manifest,
                                     std::string* error = nullptr);

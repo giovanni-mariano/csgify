@@ -7,11 +7,14 @@
 #include "csgify/session.hpp"
 
 #include "decision_pack.hpp"
+#include "decomposition_worker.hpp"
 #include "engine_internal.hpp"
 #include "engine_model.hpp"
 #include "fnv.hpp"
+#include "geometry_readback.hpp"
 #include "hole_fill.hpp"
 #include "lua_runner.hpp"
+#include "material_inventory.hpp"
 #include "operation_registry.hpp"
 #include "recipe.hpp"
 #include "replay.hpp"
@@ -81,6 +84,42 @@ constexpr const char* kReadOnlyMutation = "Read-only: no model changes.";
 constexpr const char* kPropMutation = "Read-only: proposal generation only.";
 
 constexpr VerbHelp kVerbHelp[] = {
+    {"check-geometry",
+     "check-geometry placed.step --deck geometry.i",
+     "Sample flat MCNP geometry against the occupied regions of a placed CAD model.",
+     "Checks 8192 points per solid. Use the corresponding CAD after any deliberate edits.\n"
+     "Positive-material cells participate, including zero-density placeholders.",
+     kReadOnlyMutation},
+    {"inventory",
+     "inventory input.step [--material-map materials.json] [--expected volumes.json] [--mcnp-domain ID]",
+     "Write active CAD volumes by material and generated circuit as CSV (cm^3).",
+     "  --expected PATH       independent material totals or circuit volumes in cm^3\n"
+     "  --mcnp-domain ID      exclude the selected domain boundary body",
+     kReadOnlyMutation},
+    {"fill-pipe",
+     "fill-pipe input.step --host solid:N --material N --density-g-cm3 X\n"
+     "                            (--out-step filled.step | --out geometry.i | --inventory [--expected volumes.json])\n"
+     "                            [--phase liquid|gas] [--material-map materials.json]",
+     "Create a separate material solid filling one straight cylindrical or conical pipe bore.",
+     "  --host ID             pipe wall occurrence from inspect\n"
+     "  --material N          unused MCNP material number for the contents\n"
+     "  --density-g-cm3 X     positive mass density of the contents\n"
+     "  --phase liquid|gas    default is liquid\n"
+     "  --material-map PATH   material assignments for the imported components\n"
+     "  --out-step PATH       export CAD geometry including the new solid\n"
+     "  --out PATH            export MCNP cells with the assigned material and density\n"
+     "  --inventory           write the filled model inventory to stdout as CSV",
+     "Fill the entire bore up to both end planes. Each end plane terminates the fluid region."},
+    {"heal-bore",
+     "heal-bore input.step --face face:N.M [--face face:N.M] [--remove solid:N]\n"
+     "                    --approx-volume P% [--approx-body-volume P%] [--material-map PATH]\n"
+     "                    [--out-step PATH] [--out PATH] [--log PATH]",
+     "Preview or heal a cylindrical bore into one or two host solids.",
+     "  --out-step PATH      apply and write the healed STEP\n"
+     "  --out PATH           apply and write an MCNP deck after geometry checks\n"
+     "  --keep-union-cells   preserve Boolean union cells in the preview and deck\n"
+     "Omit both output paths to preview material changes and CSG counts.",
+     "Applies hardware suppression and host replacements in one session revision."},
     {"inspect",
      "inspect input.step [--report report.json|-] [--log decisions.json]\n"
      "                            [--progress-json events.jsonl|-]\n"
@@ -96,6 +135,9 @@ constexpr VerbHelp kVerbHelp[] = {
      "  --units NAME          assert the source unit (no geometry rescale)\n"
      "  --scale X             assert the source-unit-to-mm factor (no rescale)\n"
      "  --normalize-units NM  actually rescale geometry to NM (mm|cm|m|in|...)\n"
+     "  --material-map PATH  report assignments from STEP names and colors\n"
+     "  --repair-solid ID    preview an isolated import repair\n"
+     "  --repair-max-tolerance X  cap repaired edge tolerance in source units\n"
      "  --no-overlap-check    skip the pairwise solid-overlap analysis\n"
      "                          (default: on; flags interpenetrating solids,\n"
      "                          which MCNP cannot tolerate)\n"
@@ -125,7 +167,7 @@ constexpr VerbHelp kVerbHelp[] = {
      "  --project DIR         checkpoint immutable geometry/certificate artifacts\n"
      "  --margin F            domain diagonal margin fraction (default 0.05)\n"
      "  --domain-id ID        stable modeled-domain identity\n"
-     "  --bounds CSV          explicit finite modeled-domain bounds\n"
+     "  --bounds CSV          finite modeled-domain bounds in the CAD working unit\n"
      "  --max-depth N         libalea adaptive-octree depth (default 8)\n"
      "  --min-size X          minimum octree box size (default libalea behavior)\n"
      "  --workers N           bounded classification workers (0 = runtime maximum)\n"
@@ -141,13 +183,14 @@ constexpr VerbHelp kVerbHelp[] = {
      "coverage status coverage.json\n"
      "coverage review coverage.json\n"
      "coverage queue coverage.json --out queue.json [--source final.step]\n"
-     "                                      [--resume previous-queue.json]",
+     "                                      [--resume previous-queue.json [--repair-log decisions.jsonl]]",
      "Inspect a validated Phase 8 ownership certificate without reading raw JSON.",
      "  status                 print concise domain, ownership, resource, and blocker evidence\n"
      "  review                 open the searchable Qt 6 coverage decision panel\n"
      "  queue                  persist blocking findings in the standard autonomy queue\n"
      "  --source PATH          associate corrective items with the source STEP\n"
      "  --resume PATH          verify resolved/remaining items against a replacement certificate\n"
+     "  --repair-log PATH      verify the STEP export linking a repaired source to its predecessor\n"
      "Unsafe findings remain blocking; this command cannot authorize overlap or weaken MCNP ownership.",
      kReadOnlyMutation},
     {"project",
@@ -180,9 +223,11 @@ constexpr VerbHelp kVerbHelp[] = {
      kReadOnlyMutation},
     {"decision-pack",
      "decision-pack input.step --out decisions/ [--target id] [--max-packets N]\n"
+     "                                  [--include-step]\n"
      "                                  [--hole-fill --host solid:N --near-removed solid:M]",
      "Bundle decision packets for a human or agent reviewer.",
-     "", kReadOnlyMutation},
+     "  --include-step        write an isolated AP242 STEP for each CAD target",
+     kReadOnlyMutation},
     {"dump-assembly",
      "dump-assembly input.step",
      "Print the XCAF assembly tree as text.", "", kReadOnlyMutation},
@@ -255,6 +300,12 @@ constexpr VerbHelp kVerbHelp[] = {
      "  --fixed-point           globally improving coordinator (default)\n"
      "  --single-pass           compatibility: legacy per-target decomposition pass\n"
      "  --out-step PATH         STEP output (default: <out-stem>_decomposed.step)\n"
+     "  --with-voids            certify and emit modeled-domain voids and graveyard\n"
+     "  --keep-union-cells      keep Boolean union cells intact\n"
+     "  --material-map PATH    assign materials by STEP name or color\n"
+     "  --repair-solid ID      apply a checked repair to one imported solid\n"
+     "  --repair-max-tolerance X  cap repaired edge tolerance in source units\n"
+     "  --max-target-elapsed-ms N  bound fixed-point Boolean work per target\n"
      "  --progress-json PATH    stream bounded fixed-point events as JSON Lines\n"
      "  --no-partial-commit     roll back fixed-point progress unless the result is exact\n"
      "  --legacy-global-trials  qualification oracle: copy and recertify the full model per trial\n"
@@ -277,7 +328,9 @@ constexpr VerbHelp kVerbHelp[] = {
      "Exhaustively subdivide non-convex solids (no confidence gate) then emit MCNP.",
      "  --all                   shatter every solid that fails convex validation\n"
      "  --target solid:N        shatter only the named solid(s) (repeatable)\n"
+     "  --keep-fragments        retain original CAD fragments before CSG emission\n"
      "  --max-depth N           recursion bound (default 8)\n"
+     "  --keep-union-cells      keep Boolean union cells intact\n"
      "  --approx-volume P%      measured cumulative symmetric-difference budget\n"
      "  --allow-containment-change permit measured outward numerical drift\n"
      "  --allow-topology-change permit topology-changing approximation\n"
@@ -477,7 +530,7 @@ constexpr VerbHelp kVerbHelp[] = {
      "Probe whether the OCCT viewer can run in this environment.", "",
      kReadOnlyMutation},
     {"view",
-     "view input.step [--select doc:N/solid:M|solid:M]\n"
+     "view input.step [--select doc:N/solid:M|solid:M] [--material-map materials.json]\n"
      "                         [--candidate candidate:N|best]\n"
      "                         [--review-removal removal:N]\n"
      "                         [--review-removals  (Qt component checklist and revision-bound batch confirmation)]\n"
@@ -489,6 +542,7 @@ constexpr VerbHelp kVerbHelp[] = {
      "Open the OCCT viewer for visual review and live editing.",
      "  --log decisions.json           record accepted decisions (replayable)\n"
      "  --out output.i                 emit the MCNP deck on quit\n"
+     "  --keep-union-cells             keep Boolean union cells intact\n"
      "  --viewer-backend auto|qt|x11   choose UI backend (default: auto; Qt preferred)\n"
      "  --keys A,Tab,A,Q               headless: replay keys, no window/display\n"
      "                                 (A=accept active, X=reject, Tab/BackTab=cycle,\n"
@@ -949,6 +1003,136 @@ private:
     char** argv_;
     int pos_;
 };
+
+int print_inventory(const csgify::Session& session, const csgify::DocumentId& doc,
+                    const std::string& expected_path) {
+    try {
+        auto expected = expected_path.empty() ? csgify::ExpectedVolumes{}
+            : csgify::read_expected_volumes(expected_path);
+        auto measured = csgify::measure_material_inventory(session, doc);
+        csgify::write_material_inventory_csv(std::cout,
+            csgify::compare_material_inventory(std::move(measured), expected));
+        return std::cout ? EXIT_SUCCESS : EXIT_FAILURE;
+    } catch (const std::exception& error) {
+        std::cerr << "error material_inventory: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
+}
+
+int run_heal_bore_command(int argc, char** argv) {
+    if (wants_help(argc, argv)) return print_verb_help_and_exit(argv[0], "heal-bore");
+    if (argc < 3) return EXIT_FAILURE;
+    csgify::ConversionOptions options;
+    csgify::BoreHealingRequest request;
+    std::string step, deck, log, budget, body_budget;
+    OptScanner scan(argc, argv, 3);
+    while (!scan.done()) {
+        if (scan.take_flag("--keep-union-cells")) {
+            options.split_union_cells = false;
+            continue;
+        }
+        std::string face;
+        if (scan.take_string("--face", &face)) {
+            request.bore_face_ids.push_back(face);
+        } else if (!scan.take_string("--remove", &request.hardware_id)
+                   && !scan.take_string("--material-map", &options.material_map_path)
+                   && !scan.take_string("--approx-volume", &budget)
+                   && !scan.take_string("--approx-body-volume", &body_budget)
+                   && !scan.take_string("--out-step", &step)
+                   && !scan.take_string("--out", &deck)
+                   && !scan.take_string("--log", &log)
+                   && !scan.take_string("--mcnp-domain", &options.mcnp_domain_id)) {
+            std::cerr << "error unrecognized_option: " << scan.peek() << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+    std::vector<std::filesystem::path> paths{argv[2]};
+    if (!options.material_map_path.empty()) paths.push_back(options.material_map_path);
+    for (const auto& output : {step, deck, log}) {
+        if (output.empty()) continue;
+        const auto path = std::filesystem::weakly_canonical(output);
+        for (const auto& other : paths) {
+            std::error_code error;
+            if (path == std::filesystem::weakly_canonical(other)
+                || std::filesystem::equivalent(path, other, error)) {
+                std::cerr << "error: healing inputs, outputs and decision log must have distinct paths\n";
+                return EXIT_FAILURE;
+            }
+        }
+        paths.push_back(path);
+    }
+    std::string error;
+    if (!set_uniform_approximation_budget(budget, &options.approximation, &error)) {
+        std::cerr << "error: supply --approx-volume with a percentage. " << error << '\n';
+        return EXIT_FAILURE;
+    }
+    if (!body_budget.empty()) {
+        double fraction = 0.0;
+        if (!csgify::parse_approximation_percent(body_budget, &fraction, &error)) {
+            std::cerr << "error --approx-body-volume: " << error << '\n';
+            return EXIT_FAILURE;
+        }
+        auto& policy = options.approximation;
+        policy.max_body_changed_volume_fraction = policy.max_body_added_volume_fraction =
+            policy.max_body_removed_volume_fraction = policy.max_action_changed_volume_fraction = fraction;
+    }
+    options.approximation.require_containment_preservation = false;
+    options.approximation.require_topology_preservation = request.hardware_id.empty();
+    auto session = csgify::create_session(options);
+    if (!log.empty()) csgify::attach_decision_log(*session, log, argv[2]);
+    const auto document = csgify::load_step(*session, argv[2]);
+    request.document_revision = csgify::document_revision(*session, document);
+    const auto result = csgify::heal_bores(*session, document, request, options.approximation,
+                                          !step.empty() || !deck.empty());
+    if (!result.ok) {
+        for (const auto& diagnostic : result.diagnostics)
+            std::cerr << "error " << diagnostic.code << ": " << diagnostic.message << '\n';
+        return EXIT_FAILURE;
+    }
+    for (const auto& change : result.changes)
+        std::cout << change.solid_id << " material " << change.material_id << " added "
+                  << change.added_volume << " removed " << change.removed_volume << '\n';
+    std::cout << "Clearance filled: " << result.clearance_volume << " (source units cubed)\n";
+    const auto counts = [](const char* stage, const std::optional<csgify::AleaHandoffSummary>& summary) {
+        std::cout << stage << " CSG build: ";
+        if (summary) std::cout << summary->cell_count << " cells, " << summary->surface_count << " surfaces\n";
+        else std::cout << "unavailable\n";
+    };
+    counts("Before", result.before);
+    counts("After", result.after);
+    if (!deck.empty()) {
+        const auto emitted = csgify::emit_document(*session, document, deck);
+        print_diagnostics(emitted.report);
+        if (!emitted.ok) return EXIT_FAILURE;
+    }
+    if (!step.empty()) {
+        const auto exported = csgify::export_document_step(*session, document, step);
+        if (!exported.ok) {
+            print_diagnostics(exported.report);
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+int run_inventory_command(int argc, char** argv) {
+    if (wants_help(argc, argv)) return print_verb_help_and_exit(argv[0], "inventory");
+    if (argc < 3) return EXIT_FAILURE;
+    csgify::ConversionOptions options;
+    std::string expected;
+    OptScanner scan(argc, argv, 3);
+    while (!scan.done()) {
+        if (scan.take_string("--material-map", &options.material_map_path)) continue;
+        if (scan.take_string("--mcnp-domain", &options.mcnp_domain_id)) continue;
+        if (scan.take_string("--expected", &expected)) continue;
+        std::cerr << "error unrecognized_option: " << scan.peek() << '\n';
+        return EXIT_FAILURE;
+    }
+    auto session = csgify::create_session(options);
+    const auto doc = csgify::load_step(*session, argv[2]);
+    print_diagnostics(csgify::last_report(*session));
+    return print_inventory(*session, doc, expected);
+}
 
 int run_volume_command(int argc, char** argv) {
     if (wants_help(argc, argv)) return print_verb_help_and_exit(argv[0], "volume");
@@ -2070,6 +2254,9 @@ int run_autonomy_command(int argc, char** argv) {
             persisted.coverage_certificate_path;
         queue.coverage_certificate_digest =
             persisted.coverage_certificate_digest;
+        queue.coverage_scope_digest = persisted.coverage_scope_digest;
+        queue.coverage_handoff_digest = persisted.coverage_handoff_digest;
+        queue.coverage_repairs = persisted.coverage_repairs;
         std::vector<csgify::AutonomyQueueItem> combined;
         for (const csgify::AutonomyQueueItem& item : persisted.items) {
             if (item.executed || item.rejected
@@ -2303,6 +2490,7 @@ int run_view_command(int argc, char** argv) {
     std::string commit_out_path;
     std::string headless_keys;
     std::string viewer_backend = "auto";
+    csgify::ConversionOptions options;
     csgify::HoleFillOptions hole_fill_options;
 
     for (int i = 3; i < argc; ++i) {
@@ -2310,6 +2498,10 @@ int run_view_command(int argc, char** argv) {
             preselect_id = argv[++i];
         } else if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--keep-union-cells") == 0) {
+            options.split_union_cells = false;
+        } else if (std::strcmp(argv[i], "--material-map") == 0 && i + 1 < argc) {
+            options.material_map_path = argv[++i];
         } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             commit_out_path = argv[++i];
         } else if (std::strcmp(argv[i], "--keys") == 0 && i + 1 < argc) {
@@ -2369,7 +2561,6 @@ int run_view_command(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    csgify::ConversionOptions options;
     csgify::SessionPtr session = csgify::create_session(options);
     if (!log_path.empty()) {
         csgify::attach_decision_log(*session, log_path, input_path);
@@ -2710,6 +2901,10 @@ int run_decision_pack_command(int argc, char** argv) {
         if (scan.take_string("--out", &pack_options.output_dir)) continue;
         if (scan.take_string("--target", &pack_options.target_id)) continue;
         if (scan.take_size("--max-packets", &pack_options.max_packets)) continue;
+        if (scan.take_flag("--include-step")) {
+            pack_options.include_step = true;
+            continue;
+        }
         if (scan.take_flag("--hole-fill")) {
             use_hole_fill_proposal = true;
             continue;
@@ -3608,8 +3803,12 @@ int run_inspect_command(int argc, char** argv) {
     bool allow_overlaps = false;
     std::vector<std::string> analysis_targets;
 
+    csgify::ConversionOptions options;
     OptScanner scan(argc, argv, 3);
     while (!scan.done()) {
+        if (scan.take_string("--material-map", &options.material_map_path)) continue;
+        if (scan.take_string("--repair-solid", &options.repair_solid_id)) continue;
+        if (scan.take_double("--repair-max-tolerance", &options.repair_max_tolerance)) continue;
         if (scan.take_string("--report", &report_path)) continue;
         if (scan.take_string("--log", &log_path)) continue;
         if (scan.take_string("--project", &project_path)) continue;
@@ -3632,7 +3831,6 @@ int run_inspect_command(int argc, char** argv) {
     std::cerr << "csgify: OCCT " << csgify::occt_version()
               << ", Alea " << alea_version() << '\n';
 
-    csgify::ConversionOptions options;
     options.unit_override = units_override;
     options.normalize_to_unit = normalize_to;
     options.unit_scale_to_mm_override = scale_override;
@@ -3950,10 +4148,12 @@ int run_voids_command(int argc, char** argv) {
     }
     const std::string domain_digest = csgify::alea_void_domain_digest(domain);
     const std::string policy_digest = csgify::alea_void_policy_digest(policy);
-    const std::string cache_key = "alea-void-v1:" +
+    // Earlier certificates lack the project and STEP identities needed for review.
+    const std::string cache_key = "alea-void-v4:" +
         conversion.handoff.contract_digest + ":" + domain_digest + ":" +
         policy_digest;
 
+    std::string coverage_project_id;
     std::unique_ptr<csgify::ProjectStore> project;
     std::optional<csgify::ClaimedProjectJob> claimed;
     std::string project_error;
@@ -3962,6 +4162,11 @@ int run_voids_command(int argc, char** argv) {
         if (!project->open(&project_error)) {
             std::cerr << "error alea_void_project_open_failed: "
                       << project_error << '\n';
+            return EXIT_FAILURE;
+        }
+        coverage_project_id = project->project_identity(&project_error);
+        if (coverage_project_id.empty()) {
+            std::cerr << "error alea_void_project_identity: " << project_error << '\n';
             return EXIT_FAILURE;
         }
         const auto cached = project->find_conversion_cache(cache_key, &project_error);
@@ -3986,6 +4191,15 @@ int run_voids_command(int argc, char** argv) {
                     std::cerr << "error alea_void_cached_certificate_read_failed\n";
                     return EXIT_FAILURE;
                 }
+                const auto parsed = csgify::parse_alea_coverage_certificate_json(certificate_text);
+                if (parsed.project_id != coverage_project_id
+                    || parsed.source_digest != conversion.handoff.source_digest
+                    || parsed.handoff_contract_digest != conversion.handoff.contract_digest
+                    || parsed.domain_digest != domain_digest || parsed.policy_digest != policy_digest) {
+                    std::cerr << "error alea_void_cached_certificate_identity_mismatch\n";
+                    return EXIT_FAILURE;
+                }
+                const bool certified = parsed.status == csgify::AleaCoverageCertificateStatus::certified;
                 if (output_path == "-") {
                     std::cout << certificate_text;
                 } else {
@@ -3993,22 +4207,17 @@ int run_voids_command(int argc, char** argv) {
                         certificate_source, output_path,
                         std::filesystem::copy_options::overwrite_existing);
                 }
-                if (!mcnp_path.empty()) {
+                if (certified && !mcnp_path.empty()) {
                     std::filesystem::copy_file(
                         project->artifacts().absolute_path(cached->artifact),
                         mcnp_path,
                         std::filesystem::copy_options::overwrite_existing);
                 }
-                const bool certified = certificate_text.find(
-                    "\"status\": \"certified\"") != std::string::npos;
                 std::cerr << "stage alea_void_resume: reused certificate="
-                          << cached->certificate_digest << ", geometry="
+                          << cached->certificate_digest << ", artifact="
                           << cached->artifact.digest << '\n';
                 if (open_review) {
 #if CSGIFY_HAVE_QT6_VIEWER
-                    const csgify::AleaCoverageCertificate parsed =
-                        csgify::parse_alea_coverage_certificate_json(
-                            certificate_text);
                     const int review_result = csgify::run_qt_coverage_review(
                         parsed, certificate_source.string());
                     if (review_result != 0) return review_result;
@@ -4156,9 +4365,19 @@ int run_voids_command(int argc, char** argv) {
             }
         });
     }
-    const bool generated = csgify::generate_alea_domain_voids(
+    bool generated = false;
+    try {
+        // analyze_model classifies individual bodies. Coverage also needs the
+        // pairwise OCCT check, including intersections missed by the lattice.
+        csgify::detail::detect_solid_overlaps(source_model, conversion_options, source_analysis);
+        generated = csgify::generate_alea_domain_voids(
             conversion.system.get(), source_analysis, conversion.handoff,
-            domain, policy, &certificate, &void_error);
+            domain, policy, &certificate, &void_error, coverage_project_id);
+    } catch (const std::exception& error) {
+        void_error = error.what();
+    } catch (...) {
+        void_error = "Geometry evaluation failed during void certification.";
+    }
     {
         std::lock_guard<std::mutex> lock(project_monitor_mutex);
         project_monitor_done = true;
@@ -4216,8 +4435,12 @@ int run_voids_command(int argc, char** argv) {
             return EXIT_FAILURE;
         }
     }
-    if (!mcnp_path.empty()
-        && csgify::export_mcnp(conversion.system.get(), mcnp_path) != 0) {
+    const bool certified = certificate.status == csgify::AleaCoverageCertificateStatus::certified;
+    const int exterior_graveyard_cell_id = certificate.graveyard_cell_ids.empty()
+        ? 0 : certificate.graveyard_cell_ids.back();
+    if (certified && !mcnp_path.empty()
+        && csgify::export_mcnp(conversion.system.get(), mcnp_path,
+                               exterior_graveyard_cell_id) != 0) {
         std::cerr << "error alea_void_mcnp_export_failed: " << alea_error() << '\n';
         fail_project_job("alea_void_mcnp_export_failed", alea_error(), true);
         return EXIT_FAILURE;
@@ -4239,20 +4462,21 @@ int run_voids_command(int argc, char** argv) {
                 static_cast<unsigned long long>(
                     std::chrono::steady_clock::now().time_since_epoch().count()))
              + ".i");
-        csgify::ArtifactRecord geometry_artifact;
         csgify::ArtifactRecord certificate_artifact;
-        const bool published =
-            csgify::export_mcnp(conversion.system.get(),
-                                temporary_geometry.string()) == 0
-            && project->artifacts().publish_file(
-                "alea_void_geometry_mcnp", "i", temporary_geometry,
-                &geometry_artifact, &project_error)
-            && project->record_artifact(geometry_artifact, &project_error)
-            && csgify::publish_alea_coverage_certificate(
-                project->artifacts(), certificate, &certificate_artifact,
-                &project_error)
+        bool published = csgify::publish_alea_coverage_certificate(
+            project->artifacts(), certificate, &certificate_artifact, &project_error)
             && project->record_artifact(certificate_artifact, &project_error);
-        std::remove(temporary_geometry.string().c_str());
+        // A blocked job's replayable output is its evidence. Only a certified
+        // job may publish or restore a transport deck.
+        csgify::ArtifactRecord output_artifact = certificate_artifact;
+        if (published && certified) {
+            published = csgify::export_mcnp(conversion.system.get(), temporary_geometry.string(),
+                                            exterior_graveyard_cell_id) == 0
+                && project->artifacts().publish_file("alea_void_geometry_mcnp", "i",
+                    temporary_geometry, &output_artifact, &project_error)
+                && project->record_artifact(output_artifact, &project_error);
+            std::remove(temporary_geometry.string().c_str());
+        }
         if (!published) {
             std::cerr << "error alea_void_project_publish_failed: "
                       << project_error << '\n';
@@ -4269,7 +4493,7 @@ int run_voids_command(int argc, char** argv) {
         terminal_event.elapsed_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - project_run_start).count();
         if (!project_progress->complete(
-                terminal_event, geometry_artifact,
+                terminal_event, output_artifact,
                 certificate_artifact.digest)) {
             project_error = project_progress->last_error();
             std::cerr << "error alea_void_project_checkpoint_failed: "
@@ -4286,15 +4510,15 @@ int run_voids_command(int argc, char** argv) {
         cache.cache_key = cache_key;
         cache.geometry_digest = conversion.handoff.contract_digest;
         cache.policy_digest = policy_digest;
-        cache.artifact = geometry_artifact;
+        cache.artifact = output_artifact;
         cache.certificate_digest = certificate_artifact.digest;
         if (!project->record_conversion_cache(cache, &project_error)) {
             std::cerr << "warning alea_void_cache_checkpoint_failed: "
                       << project_error << '\n';
         }
         std::cerr << "stage alea_void_checkpoint: completed certificate="
-                  << certificate_artifact.digest << ", geometry="
-                  << geometry_artifact.digest << '\n';
+                  << certificate_artifact.digest << ", artifact="
+                  << output_artifact.digest << '\n';
     }
     std::cerr << "stage alea_void_generate: completed status="
               << csgify::alea_coverage_status_name(certificate.status)
@@ -4312,8 +4536,7 @@ int run_voids_command(int argc, char** argv) {
         return EXIT_FAILURE;
 #endif
     }
-    return certificate.status == csgify::AleaCoverageCertificateStatus::certified
-        ? EXIT_SUCCESS : EXIT_FAILURE;
+    return certified ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int run_project_command(int argc, char** argv) {
@@ -4526,10 +4749,12 @@ int run_coverage_command(int argc, char** argv) {
         std::string output_path;
         std::string source_path;
         std::string resume_path;
+        std::string repair_log;
         OptScanner scan(argc, argv, 4);
         while (!scan.done()) {
             if (scan.take_string("--out", &output_path)) continue;
             if (scan.take_string("--source", &source_path)) continue;
+            if (scan.take_string("--repair-log", &repair_log)) continue;
             if (scan.take_string("--resume", &resume_path)) continue;
             std::cerr << "error unrecognized_option: " << scan.peek() << '\n';
             return EXIT_FAILURE;
@@ -4539,22 +4764,22 @@ int run_coverage_command(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         csgify::AutonomyQueue queue;
-        if (!resume_path.empty()) {
-            try {
+        try {
+            if (!resume_path.empty()) {
                 queue = csgify::read_autonomy_queue_json(resume_path);
-            } catch (const std::exception& exception) {
-                std::cerr << "error coverage_queue_resume_invalid: "
-                          << exception.what() << '\n';
-                return EXIT_FAILURE;
+                csgify::reconcile_coverage_autonomy_queue(
+                    queue, certificate, argv[3], source_path, repair_log);
+            } else {
+                if (!repair_log.empty())
+                    throw std::runtime_error("--repair-log requires --resume");
+                csgify::AutonomyPolicy policy;
+                policy.mode = csgify::AutonomyMode::propose;
+                queue = csgify::make_coverage_autonomy_queue(
+                    certificate, argv[3], source_path, policy);
             }
-            if (!source_path.empty()) queue.source_path = source_path;
-            csgify::reconcile_coverage_autonomy_queue(
-                queue, certificate, argv[3]);
-        } else {
-            csgify::AutonomyPolicy policy;
-            policy.mode = csgify::AutonomyMode::propose;
-            queue = csgify::make_coverage_autonomy_queue(
-                certificate, argv[3], source_path, policy);
+        } catch (const std::exception& exception) {
+            std::cerr << "error coverage_queue_binding: " << exception.what() << '\n';
+            return EXIT_FAILURE;
         }
         if (csgify::write_autonomy_queue_json(queue, output_path) != 0) {
             std::cerr << "error coverage_queue_write_failed: " << output_path << '\n';
@@ -4847,6 +5072,7 @@ int run_decompose_apply_command(int argc, char** argv) {
     std::size_t max_targets_value = 0;
     std::vector<std::string> selected_targets;
     bool allow_overlaps = false;
+    bool with_voids = false;
     std::string mcnp_domain_id;
     bool require_domain_coverage = false;
     bool fixed_point = true;
@@ -4863,6 +5089,7 @@ int run_decompose_apply_command(int argc, char** argv) {
     std::size_t fixed_max_splitter_calls = 4096;
     std::size_t fixed_max_residual_pieces = 256;
     std::size_t fixed_max_elapsed_ms = 0;
+    std::size_t fixed_max_target_elapsed_ms = 0;
     std::size_t fixed_max_parallel_families = 8;
     std::size_t fixed_max_planes_per_batch = 64;
     std::size_t fixed_max_local_boolean_calls = 2048;
@@ -4871,8 +5098,16 @@ int run_decompose_apply_command(int argc, char** argv) {
     double fixed_max_action_volume_delta = 1.0e-6;
     std::string approximation_percent;
 
+    csgify::ConversionOptions options;
     OptScanner scan(argc, argv, 5);
     while (!scan.done()) {
+        if (scan.take_flag("--keep-union-cells")) {
+            options.split_union_cells = false;
+            continue;
+        }
+        if (scan.take_string("--material-map", &options.material_map_path)) continue;
+        if (scan.take_string("--repair-solid", &options.repair_solid_id)) continue;
+        if (scan.take_double("--repair-max-tolerance", &options.repair_max_tolerance)) continue;
         std::string target_id;
         if (scan.take_string("--log", &log_path)) continue;
         if (scan.take_string("--out-step", &step_out_path)) continue;
@@ -4899,6 +5134,7 @@ int run_decompose_apply_command(int argc, char** argv) {
         if (scan.take_size("--max-residual-pieces",
                            &fixed_max_residual_pieces)) continue;
         if (scan.take_size("--max-elapsed-ms", &fixed_max_elapsed_ms)) continue;
+        if (scan.take_size("--max-target-elapsed-ms", &fixed_max_target_elapsed_ms)) continue;
         if (scan.take_size("--max-parallel-families",
                            &fixed_max_parallel_families)) continue;
         if (scan.take_size("--max-planes-per-batch",
@@ -4920,6 +5156,7 @@ int run_decompose_apply_command(int argc, char** argv) {
         if (scan.take_flag("--allow-medium-confidence-auto")) { allow_medium = true; continue; }
         if (scan.take_flag("--allow-bbox-fallback-auto")) { allow_bbox_fallback = true; continue; }
         if (scan.take_flag("--allow-overlaps")) { allow_overlaps = true; continue; }
+        if (scan.take_flag("--with-voids")) { with_voids = true; continue; }
         if (scan.take_flag("--fixed-point")) {
             fixed_point = true;
             fixed_point_explicit = true;
@@ -4997,7 +5234,6 @@ int run_decompose_apply_command(int argc, char** argv) {
     std::cerr << "csgify: OCCT " << csgify::occt_version()
               << ", Alea " << alea_version() << '\n';
 
-    csgify::ConversionOptions options;
     // This command performs its own bounded BSP decomposition below.  If a
     // target remains unresolved, do not let emission retry with the legacy
     // all-planar-faces splitter: on solids with many planar faces that single
@@ -5105,6 +5341,11 @@ int run_decompose_apply_command(int argc, char** argv) {
     if (fixed_point && !fixed_point_explicit && !selected_targets.empty()) {
         fixed_point = false;
     }
+    if (!fixed_point && fixed_max_target_elapsed_ms > 0) {
+        std::cerr << "error target_timeout_requires_fixed_point: "
+                     "--max-target-elapsed-ms applies to fixed-point decomposition\n";
+        return EXIT_FAILURE;
+    }
 
     if (fixed_point) {
         if (!selected_targets.empty()) {
@@ -5123,6 +5364,8 @@ int run_decompose_apply_command(int argc, char** argv) {
         fixed_policy.max_active_pieces = fixed_max_active_pieces;
         fixed_policy.max_residual_pieces = fixed_max_residual_pieces;
         fixed_policy.max_elapsed_ms = fixed_max_elapsed_ms;
+        fixed_policy.max_target_elapsed_ms = fixed_max_target_elapsed_ms;
+        fixed_policy.decomposition_worker_executable = argv[0];
         fixed_policy.max_target_depth = has_max_depth
             ? static_cast<int>(max_depth_value) : fixed_policy.max_target_depth;
         fixed_policy.max_cumulative_relative_volume_delta =
@@ -5315,7 +5558,8 @@ int run_decompose_apply_command(int argc, char** argv) {
             }
         }
         csgify::CommandResult emitted = csgify::emit_document(
-            *session, document_id, output_path, csgify::ReportIdMode::local);
+            *session, document_id, output_path, csgify::ReportIdMode::local,
+            {}, with_voids);
         print_diagnostics(emitted.report);
         print_summary(emitted.report);
         if (!report_path.empty()
@@ -5484,7 +5728,7 @@ int run_decompose_apply_command(int argc, char** argv) {
 
     csgify::CommandResult result =
         csgify::emit_document(*session, document_id, output_path,
-                               csgify::ReportIdMode::local);
+                               csgify::ReportIdMode::local, {}, with_voids);
     print_diagnostics(result.report);
     print_summary(result.report);
 
@@ -5519,6 +5763,7 @@ int run_shatter_command(int argc, char** argv) {
     double max_depth_value = 8.0;
     bool shatter_all = false;
     bool allow_volume_drift = false;
+    csgify::ConversionOptions options;
     bool allow_overlaps = false;
     std::vector<std::string> selected_targets;
     std::string mcnp_domain_id;
@@ -5529,6 +5774,10 @@ int run_shatter_command(int argc, char** argv) {
 
     OptScanner scan(argc, argv, 5);
     while (!scan.done()) {
+        if (scan.take_flag("--keep-union-cells")) {
+            options.split_union_cells = false;
+            continue;
+        }
         std::string target_id;
         if (scan.take_string("--log", &log_path)) continue;
         if (scan.take_string("--out-step", &step_out_path)) continue;
@@ -5541,6 +5790,7 @@ int run_shatter_command(int argc, char** argv) {
             continue;
         }
         if (scan.take_flag("--all")) { shatter_all = true; continue; }
+        if (scan.take_flag("--keep-fragments")) { options.coalesce_fragments = false; continue; }
         if (scan.take_flag("--allow-shatter-volume-drift")) {
             allow_volume_drift = true;
             continue;
@@ -5576,7 +5826,6 @@ int run_shatter_command(int argc, char** argv) {
     std::cerr << "csgify: OCCT " << csgify::occt_version()
               << ", Alea " << alea_version() << '\n';
 
-    csgify::ConversionOptions options;
     if (allow_overlaps) options.allow_overlaps = true;
     options.mcnp_domain_id = mcnp_domain_id;
     options.require_domain_coverage = require_domain_coverage;
@@ -6357,8 +6606,105 @@ int run_apply_command(int argc, char** argv) {
     return EXIT_SUCCESS;
 }
 
+int run_fill_pipe_command(int argc, char** argv) {
+    if (wants_help(argc, argv)) return print_verb_help_and_exit(argv[0], "fill-pipe");
+    std::string host, output_step, output_mcnp;
+    bool inventory = false;
+    std::string expected;
+    std::string phase = "liquid";
+    double density = 0.0;
+    std::size_t material_number = 0;
+    csgify::ConversionOptions options;
+    OptScanner scan(argc, argv, 3);
+    while (!scan.done()) {
+        if (scan.take_flag("--inventory")) { inventory = true; continue; }
+        if (scan.take_string("--expected", &expected)) continue;
+        if (scan.take_string("--host", &host)) continue;
+        if (scan.take_string("--material-map", &options.material_map_path)) continue;
+        if (scan.take_string("--out-step", &output_step)) continue;
+        if (scan.take_string("--out", &output_mcnp)) continue;
+        if (scan.take_string("--phase", &phase)) continue;
+        if (scan.take_size("--material", &material_number)) continue;
+        if (scan.take_double("--density-g-cm3", &density)) continue;
+        std::cerr << "error unrecognized_option: " << scan.peek() << '\n';
+        return EXIT_FAILURE;
+    }
+    const int output_count = int(!output_step.empty()) + int(!output_mcnp.empty()) + int(inventory);
+    if (argc < 3 || host.empty() || output_count != 1
+        || (!expected.empty() && !inventory)
+        || material_number == 0 || material_number > std::numeric_limits<int>::max()
+        || !std::isfinite(density) || density <= 0.0
+        || (phase != "liquid" && phase != "gas")) {
+        print_verb_help(std::cerr, argv[0], *lookup_verb_help("fill-pipe"));
+        return EXIT_FAILURE;
+    }
+    const std::string& output = output_step.empty() ? output_mcnp : output_step;
+    std::error_code ec;
+    if (!inventory && (std::filesystem::equivalent(argv[2], output, ec)
+        || (!options.material_map_path.empty()
+            && std::filesystem::equivalent(options.material_map_path, output, ec)))) {
+        std::cerr << "error fill_pipe_output_is_input: choose a separate output file\n";
+        return EXIT_FAILURE;
+    }
+    auto session = csgify::create_session(options);
+    const auto doc = csgify::load_step(*session, argv[2]);
+    const auto local = csgify::ReportIdMode::local;
+    const auto inspected = csgify::analyze(*session, doc, local);
+    if (!inspected.report.ok() || !options.material_map_path.empty())
+        print_diagnostics(inspected.report);
+    if (!inspected.report.ok()) return EXIT_FAILURE;
+    const auto& instances = inspected.report.component_instances;
+    const auto occurrence = std::find_if(instances.begin(), instances.end(),
+        [&](const auto& entry) { return entry.active && entry.source_shape_id == host; });
+    if (occurrence == instances.end()) {
+        std::cerr << "error medium_host_component_not_found: " << host << '\n';
+        return EXIT_FAILURE;
+    }
+    const csgify::NewFluidMaterial fluid{
+        phase == "liquid" ? csgify::MaterialPhase::liquid : csgify::MaterialPhase::gas,
+        density};
+    csgify::MediumGenerationRequest request;
+    request.id = "medium:bore:" + occurrence->id;
+    request.host_component_ids = {occurrence->id};
+    request.material_id = "material:" + std::to_string(material_number);
+    request.ports = {{"port:1", csgify::MediumPortDisposition::cap_here},
+                     {"port:2", csgify::MediumPortDisposition::cap_here}};
+    const auto proposal = csgify::propose_contained_medium(*session, doc, request, local, fluid);
+    if (!proposal.ok) {
+        for (const auto& d : proposal.diagnostics)
+            std::cerr << severity_name(d.severity) << ' ' << d.code << ' ' << d.message << '\n';
+        return EXIT_FAILURE;
+    }
+    const auto applied = csgify::apply_contained_medium(*session, doc, request, true, local, fluid);
+    if (!applied.ok) {
+        print_diagnostics(applied.report);
+        return EXIT_FAILURE;
+    }
+    if (inventory) return print_inventory(*session, doc, expected);
+    if (!output_step.empty()) {
+        const auto exported = csgify::export_document_step(*session, doc, output_step, local);
+        if (!exported.ok) {
+            print_diagnostics(exported.report);
+            return EXIT_FAILURE;
+        }
+    } else {
+        const auto decomposition = csgify::decompose_to_fixed_point(*session, doc, {}, local);
+        if (!decomposition.summary.exact) {
+            print_diagnostics(decomposition.command.report);
+            return EXIT_FAILURE;
+        }
+        const auto emitted = csgify::emit_document(*session, doc, output_mcnp, local);
+        print_diagnostics(emitted.report);
+        if (!emitted.ok) return EXIT_FAILURE;
+    }
+    std::cout << host << " filled with " << request.material_id << ", volume "
+              << proposal.certificate.generated_volume << ' ' << inspected.report.length_unit
+              << "^3, density " << density << " g/cm^3\n";
+    return EXIT_SUCCESS;
+}
+
 int run_default_convert(int argc, char** argv) {
-    if (argc != 3) {
+    if (argc < 3) {
         usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -6366,6 +6712,14 @@ int run_default_convert(int argc, char** argv) {
               << ", Alea " << alea_version() << '\n';
 
     csgify::ConversionOptions options;
+    OptScanner scan(argc, argv, 3);
+    while (!scan.done()) {
+        if (scan.take_string("--material-map", &options.material_map_path)) continue;
+        if (scan.take_string("--repair-solid", &options.repair_solid_id)) continue;
+        if (scan.take_double("--repair-max-tolerance", &options.repair_max_tolerance)) continue;
+        std::cerr << "error unrecognized_option: " << scan.peek() << '\n';
+        return EXIT_FAILURE;
+    }
     csgify::SessionPtr session = csgify::create_session(options);
     const csgify::DocumentId document_id = csgify::load_step(*session, argv[1]);
 
@@ -6464,8 +6818,7 @@ int run_dump_assembly_command(int argc, char** argv) {
     }
     const std::string input_path = argv[2];
 
-    csgify::ConversionOptions options;
-    csgify::CadModel model = csgify::load_step_model(input_path, options);
+    csgify::CadModel model = csgify::read_step_assembly_inventory(input_path);
 
     for (const csgify::Diagnostic& d : model.diagnostics) {
         std::cerr << severity_name(d.severity) << " " << d.code
@@ -6704,6 +7057,8 @@ int main(int argc, char** argv) {
     }
 
     const std::string verb = argv[1];
+    if (verb == "_decomposition-worker")
+        return csgify::detail::run_decomposition_worker(argc, argv);
 
     // help / --help / -h: print global usage on stdout (exit 0). With a
     // second arg, treat it as a verb name and print that verb's help.
@@ -6722,6 +7077,15 @@ int main(int argc, char** argv) {
     }
 
     if (verb == "inspect") return run_inspect_command(argc, argv);
+    if (verb == "check-geometry") {
+        if (wants_help(argc, argv)) return print_verb_help_and_exit(argv[0], verb);
+        if (argc != 5 || std::strcmp(argv[3], "--deck") != 0) {
+            print_verb_help(std::cerr, argv[0], *lookup_verb_help(verb));
+            return EXIT_FAILURE;
+        }
+        return csgify::check_assembly_deck(argv[2], argv[4]) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (verb == "fill-pipe") return run_fill_pipe_command(argc, argv);
     if (verb == "handoff") return run_handoff_command(argc, argv);
     if (verb == "voids") return run_voids_command(argc, argv);
     if (verb == "coverage") return run_coverage_command(argc, argv);
@@ -6739,6 +7103,8 @@ int main(int argc, char** argv) {
     if (verb == "shatter") return run_shatter_command(argc, argv);
     if (verb == "compact") return run_compact_command(argc, argv);
     if (verb == "replay") return run_replay_command(argc, argv);
+    if (verb == "heal-bore") return run_heal_bore_command(argc, argv);
+    if (verb == "inventory") return run_inventory_command(argc, argv);
     if (verb == "volume")  return run_volume_command(argc, argv);
     if (verb == "simplify") return run_simplify_command(argc, argv);
     if (verb == "auto-fit") return run_auto_fit_command(argc, argv);

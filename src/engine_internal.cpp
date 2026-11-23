@@ -575,9 +575,9 @@ bool validate_convex_halfspace_cell(const TopoDS_Solid& solid,
                 effective_tolerance);
             const TopoDS_Solid halfspace =
                 BRepPrimAPI_MakeHalfSpace(face, reference).Solid();
-            BRepAlgoAPI_Cut outside_cut;
-            build_binary_boolean(outside_cut, solid, halfspace);
-            if (!outside_cut.IsDone()) {
+            const auto outside_cut = binary_boolean_shape<BRepAlgoAPI_Cut>(
+                "cut", solid, halfspace);
+            if (outside_cut.IsNull()) {
                 cert.failure_code = "halfspace_boolean_failed";
                 add_diag(report, DiagnosticSeverity::error,
                          "convexity_certificate_unknown",
@@ -587,7 +587,7 @@ bool validate_convex_halfspace_cell(const TopoDS_Solid& solid,
             }
             ++cert.boolean_halfspace_checks;
             GProp_GProps outside_props;
-            BRepGProp::VolumeProperties(outside_cut.Shape(), outside_props);
+            BRepGProp::VolumeProperties(outside_cut, outside_props);
             const double outside_volume = std::abs(outside_props.Mass());
             cert.maximum_outside_volume =
                 std::max(cert.maximum_outside_volume, outside_volume);
@@ -714,11 +714,11 @@ bool find_convexity_failure_face(const TopoDS_Solid& solid,
                 effective_tolerance);
             const TopoDS_Solid halfspace =
                 BRepPrimAPI_MakeHalfSpace(face, reference).Solid();
-            BRepAlgoAPI_Cut outside_cut;
-            build_binary_boolean(outside_cut, solid, halfspace);
-            if (!outside_cut.IsDone()) continue;
+            const auto outside_cut = binary_boolean_shape<BRepAlgoAPI_Cut>(
+                "cut", solid, halfspace);
+            if (outside_cut.IsNull()) continue;
             GProp_GProps outside_props;
-            BRepGProp::VolumeProperties(outside_cut.Shape(), outside_props);
+            BRepGProp::VolumeProperties(outside_cut, outside_props);
             GProp_GProps source_props;
             BRepGProp::VolumeProperties(solid, source_props);
             const double source_volume = std::abs(source_props.Mass());

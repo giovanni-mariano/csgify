@@ -43,6 +43,14 @@ std::string escape_json(const std::string& value) {
     return out.str();
 }
 
+std::size_t positive_index(const JsonValue& value, const char* field) {
+    const double n = value.as_number();
+    if (!(n >= 1 && n < static_cast<double>(std::numeric_limits<std::size_t>::max()))
+        || std::floor(n) != n)
+        throw std::runtime_error(std::string("invalid coverage repair ") + field);
+    return static_cast<std::size_t>(n);
+}
+
 bool id_matches(const std::string& left, const std::string& right) {
     if (left == right) return true;
     const auto local = [](const std::string& id) {
@@ -683,6 +691,7 @@ std::string autonomy_conversion_policy_digest(
           << options.defer_curved_halfspace_certificates << '|'
           << options.try_planar_decomposition << '|'
           << options.split_union_cells << '|'
+          << options.coalesce_fragments << '|'
           << options.decomposition_relative_volume_tolerance << '|'
           << options.shatter_max_depth << '|'
           << options.shatter_relative_volume_tolerance << '|'
@@ -1432,6 +1441,34 @@ AutonomyQueue read_autonomy_queue_json(const std::string& path) {
         queue.coverage_certificate_path = v->as_string();
     if (const JsonValue* v = root->get("coverage_certificate_digest"))
         queue.coverage_certificate_digest = v->as_string();
+    if (const auto* v = root->get("coverage_scope_digest"))
+        queue.coverage_scope_digest = v->as_string();
+    if (const auto* v = root->get("coverage_handoff_digest"))
+        queue.coverage_handoff_digest = v->as_string();
+    const auto* repairs = root->get("coverage_repairs");
+    if (!queue.coverage_certificate_digest.empty()
+        && (queue.source_digest.empty() || queue.coverage_scope_digest.empty()
+            || queue.coverage_handoff_digest.empty() || !repairs))
+        throw std::runtime_error("incomplete coverage queue; regenerate from the baseline certificate");
+    if (repairs) {
+        if (repairs->kind != JsonKind::array) throw std::runtime_error("invalid coverage repair history");
+        for (const auto& row : repairs->arr) {
+            CoverageRepairRecord r;
+            auto field = [&](const char* key) -> const JsonValue& {
+                if (!row->get(key)) throw std::runtime_error("incomplete coverage repair record");
+                return *row->get(key);
+            };
+            r.previous_certificate = field("previous_certificate").as_string();
+            r.replacement_certificate = field("replacement_certificate").as_string();
+            r.source_digest = field("source_digest").as_string();
+            r.export_digest = field("export_digest").as_string();
+            r.journal_path = field("journal_path").as_string();
+            r.document_id = field("document_id").as_string();
+            r.export_sequence = positive_index(field("export_sequence"), "export_sequence");
+            r.document_revision = positive_index(field("document_revision"), "document_revision");
+            queue.coverage_repairs.push_back(std::move(r));
+        }
+    }
     const std::string mode = root->get("mode") ? root->get("mode")->as_string() : "propose";
     queue.mode = mode == "auto" ? AutonomyMode::automatic
         : mode == "explain" ? AutonomyMode::explain : AutonomyMode::propose;
@@ -1657,6 +1694,63 @@ AutonomyQueue evaluate_autonomy_queue(Session& session,
     return queue;
 }
 
+namespace {
+
+std::string coverage_scope(const AleaCoverageCertificate& certificate) {
+    std::ostringstream scope;
+    scope << certificate.project_id << '|' << certificate.domain_digest << '|'
+          << std::setprecision(17) << certificate.source_length_unit_to_mm << '|'
+          << certificate.policy_digest;
+    const auto text = scope.str();
+    return fnv1a128_hex(fnv1a128(text.data(), text.size()));
+}
+
+CoverageRepairRecord verify_coverage_export(const std::string& journal,
+                                            const std::string& previous,
+                                            const std::string& replacement,
+                                            std::string* exported_path) {
+    std::ifstream input(journal);
+    if (!input) throw std::runtime_error("cannot read the repair decision log");
+    std::string line;
+    if (!std::getline(input, line)) throw std::runtime_error("empty repair decision log");
+    const auto manifest = JsonParser(line).parse();
+    if (!manifest->get("schema") || manifest->get("schema")->as_string() != "csgify.decision-log"
+        || !manifest->get("schema_version") || manifest->get("schema_version")->as_number() != 1
+        || !manifest->get("kind") || manifest->get("kind")->as_string() != "manifest") {
+        throw std::runtime_error("invalid repair decision log manifest");
+    }
+    while (std::getline(input, line)) {
+        if (line.empty()) continue;
+        const auto row = JsonParser(line).parse();
+        const auto* params = row->get("params");
+        if (!row->get("kind") || row->get("kind")->as_string() != "decision"
+            || !row->get("op") || row->get("op")->as_string() != "export_step"
+            || !row->get("result") || row->get("result")->as_string() != "applied"
+            || !params || !params->get("source_digest") || !params->get("export_digest")
+            || params->get("source_digest")->as_string() != previous
+            || params->get("export_digest")->as_string() != replacement) continue;
+        const auto* target = row->get("target");
+        const auto* revision = params->get("document_revision");
+        const auto* seq = row->get("seq");
+        if (!target || !target->get("kind") || target->get("kind")->as_string() != "document"
+            || !target->get("shape_id") || target->get("shape_id")->as_string().empty()
+            || !revision || !seq || !params->get("output_path")
+            || params->get("output_path")->as_string().empty()) continue;
+        CoverageRepairRecord record;
+        record.source_digest = previous;
+        record.export_digest = replacement;
+        record.journal_path = journal;
+        record.document_id = target->get("shape_id")->as_string();
+        record.document_revision = positive_index(*revision, "document_revision");
+        record.export_sequence = positive_index(*seq, "export_sequence");
+        *exported_path = params->get("output_path")->as_string();
+        return record;
+    }
+    throw std::runtime_error("the journal has no successful revised STEP export linking these two source digests");
+}
+
+} // namespace
+
 AutonomyQueue make_coverage_autonomy_queue(
     const AleaCoverageCertificate& certificate,
     std::string certificate_path,
@@ -1670,8 +1764,11 @@ AutonomyQueue make_coverage_autonomy_queue(
     AutonomyQueue queue;
     queue.document_id = certificate.domain.domain_id;
     queue.source_path = std::move(source_path);
-    if (!queue.source_path.empty())
-        queue.source_digest = fnv1a128_file_hex(queue.source_path);
+    queue.source_digest = certificate.source_digest.substr(9);
+    if (!queue.source_path.empty() && fnv1a128_file_hex(queue.source_path) != queue.source_digest)
+        throw std::runtime_error("source STEP does not match the coverage certificate");
+    queue.coverage_scope_digest = coverage_scope(certificate);
+    queue.coverage_handoff_digest = certificate.handoff_contract_digest;
     queue.coverage_certificate_path = std::move(certificate_path);
     queue.coverage_certificate_digest = certificate.certificate_digest;
     queue.mode = policy.mode;
@@ -1725,9 +1822,33 @@ AutonomyQueue make_coverage_autonomy_queue(
 void reconcile_coverage_autonomy_queue(
     AutonomyQueue& queue,
     const AleaCoverageCertificate& replacement,
-    std::string replacement_path) {
+    std::string replacement_path,
+    std::string source_path,
+    const std::string& repair_log) {
     AutonomyQueue fresh = make_coverage_autonomy_queue(
-        replacement, replacement_path, queue.source_path, queue.policy);
+        replacement, replacement_path, {}, queue.policy);
+    if (queue.coverage_scope_digest.empty() || queue.coverage_certificate_digest.empty()
+        || queue.source_digest.empty())
+        throw std::runtime_error("queue has no bound coverage evidence; regenerate the certificate and queue");
+    if (fresh.coverage_scope_digest != queue.coverage_scope_digest)
+        throw std::runtime_error("replacement coverage project, domain, units or verification policy differs");
+    if (queue.coverage_handoff_digest.empty()
+        || (queue.source_digest == fresh.source_digest
+            && queue.coverage_handoff_digest != fresh.coverage_handoff_digest))
+        throw std::runtime_error("replacement handoff differs for the same STEP contents");
+    std::optional<CoverageRepairRecord> repair;
+    if (queue.source_digest != fresh.source_digest) {
+        if (repair_log.empty()) throw std::runtime_error("changed STEP contents require --repair-log");
+        std::string exported_path;
+        repair = verify_coverage_export(repair_log, queue.source_digest, fresh.source_digest, &exported_path);
+        repair->previous_certificate = queue.coverage_certificate_digest;
+        repair->replacement_certificate = replacement.certificate_digest;
+        if (source_path.empty()) source_path = exported_path;
+    } else if (source_path.empty()) {
+        source_path = queue.source_path;
+    }
+    if (!source_path.empty() && fnv1a128_file_hex(source_path) != fresh.source_digest)
+        throw std::runtime_error("source STEP does not match the replacement certificate");
     std::map<std::string, AutonomyQueueItem> current;
     for (AutonomyQueueItem& item : fresh.items)
         current.emplace(item.proposal.id, std::move(item));
@@ -1741,10 +1862,16 @@ void reconcile_coverage_autonomy_queue(
         auto still_blocking = current.find(item.proposal.id);
         if (still_blocking != current.end()) {
             // Retain review history while refreshing measured count/action.
-            still_blocking->second.review_rationale = item.review_rationale;
+            if (!item.executed)
+                still_blocking->second.review_rationale = item.review_rationale;
             still_blocking->second.rejected = false;
             merged.push_back(std::move(still_blocking->second));
             current.erase(still_blocking);
+            continue;
+        }
+        if (item.executed || replacement.status != AleaCoverageCertificateStatus::certified) {
+            // An incomplete check cannot prove that a missing finding was repaired.
+            merged.push_back(std::move(item));
             continue;
         }
         item.executed = true;
@@ -1760,6 +1887,10 @@ void reconcile_coverage_autonomy_queue(
         merged.push_back(std::move(item));
     }
     for (auto& entry : current) merged.push_back(std::move(entry.second));
+    if (repair) queue.coverage_repairs.push_back(std::move(*repair));
+    queue.source_path = std::move(source_path);
+    queue.source_digest = fresh.source_digest;
+    queue.coverage_handoff_digest = fresh.coverage_handoff_digest;
     queue.items = std::move(merged);
     queue.document_id = replacement.domain.domain_id;
     queue.coverage_certificate_path = std::move(replacement_path);
@@ -1967,8 +2098,26 @@ int write_autonomy_queue_json(const AutonomyQueue& queue,
          << "  \"coverage_certificate_path\": \""
          << escape_json(queue.coverage_certificate_path) << "\",\n"
          << "  \"coverage_certificate_digest\": \""
-         << escape_json(queue.coverage_certificate_digest) << "\",\n"
-         << "  \"mode\": \"" << autonomy_mode_name(queue.mode) << "\",\n"
+         << escape_json(queue.coverage_certificate_digest) << "\",\n";
+    if (!queue.coverage_scope_digest.empty()) {
+        *out << "  \"coverage_scope_digest\": \"" << escape_json(queue.coverage_scope_digest)
+             << "\",\n  \"coverage_handoff_digest\": \"" << escape_json(queue.coverage_handoff_digest)
+             << "\",\n  \"coverage_repairs\": [";
+        for (std::size_t i = 0; i < queue.coverage_repairs.size(); ++i) {
+            const auto& r = queue.coverage_repairs[i];
+            if (i) *out << ',';
+            *out << "{\"previous_certificate\":\"" << escape_json(r.previous_certificate)
+                 << "\",\"replacement_certificate\":\"" << escape_json(r.replacement_certificate)
+                 << "\",\"source_digest\":\"" << escape_json(r.source_digest)
+                 << "\",\"export_digest\":\"" << escape_json(r.export_digest)
+                 << "\",\"journal_path\":\"" << escape_json(r.journal_path)
+                 << "\",\"document_id\":\"" << escape_json(r.document_id)
+                 << "\",\"export_sequence\":" << r.export_sequence
+                 << ",\"document_revision\":" << r.document_revision << '}';
+        }
+        *out << "],\n";
+    }
+    *out << "  \"mode\": \"" << autonomy_mode_name(queue.mode) << "\",\n"
          << "  \"policy\": {\"allow_high_confidence_decomposition\":"
          << (queue.policy.allow_high_confidence_decomposition ? "true" : "false")
          << ",\"allow_exact_surface_replacement\":"

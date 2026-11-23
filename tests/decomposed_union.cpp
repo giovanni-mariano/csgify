@@ -6,6 +6,7 @@
 #include <iostream>
 
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
 #include <TopoDS.hxx>
 
 namespace {
@@ -49,9 +50,22 @@ int main() {
         return fail("automatic union/split defaults are not enabled");
     }
 
+    // The sphere's poles lie on the bisecting plane. Its curved boundary
+    // extends on both sides even though its vertices do not show this.
+    const TopoDS_Solid sphere = BRepPrimAPI_MakeSphere(2.0).Solid();
+    const gp_Dir normal(1, 0, 0);
+    if (!csgify::detail::plane_can_split_solid(
+            sphere, gp_Pln(gp_Pnt(0, 0, 0), normal), options.linear_tolerance)
+        || csgify::detail::plane_can_split_solid(
+            sphere, gp_Pln(gp_Pnt(2, 0, 0), normal), options.linear_tolerance)) {
+        return fail("plane prescreen did not distinguish a curved crossing from tangency");
+    }
+
     // These are the two halves of one box. Their shared decomposition plane
     // must cancel, leaving one intersection cell.
     csgify::CadModel convex;
+    convex.length_unit = "cm";
+    convex.length_unit_to_mm = 10.0;
     csgify::ConversionReport split_report;
     const TopoDS_Solid whole = TopoDS::Solid(
         BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape());
@@ -83,6 +97,10 @@ int main() {
     if (!reunited.report.ok()) return fail("convex partition did not convert");
     if (alea_cell_count(reunited.system.get()) != 1) {
         return fail("convex partition was not reunited into one cell");
+    }
+    if (alea_find_cell(reunited.system.get(), 9.0, 9.0, 9.0) < 0
+        || alea_find_cell(reunited.system.get(), 10.5, 9.0, 9.0) >= 0) {
+        return fail("centimeter CAD partition was rescaled during emission");
     }
     alea_node_id_t root = ALEA_NODE_ID_INVALID;
     if (alea_cell_get(reunited.system.get(), 0, nullptr, nullptr, nullptr,

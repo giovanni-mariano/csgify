@@ -101,6 +101,17 @@ struct AutonomyQueueItem {
     std::string review_rationale;
 };
 
+struct CoverageRepairRecord {
+    std::string previous_certificate;
+    std::string replacement_certificate;
+    std::string source_digest;
+    std::string export_digest;
+    std::string journal_path;
+    std::string document_id;
+    std::size_t export_sequence = 0;
+    std::size_t document_revision = 0;
+};
+
 struct AutonomyQueue {
     // Stable identity of the external request. The digest binds the ID,
     // source/revision precondition, and normalized action payloads.
@@ -119,6 +130,9 @@ struct AutonomyQueue {
     AutonomyPreparationPolicy preparation;
     std::string coverage_certificate_path;
     std::string coverage_certificate_digest;
+    std::string coverage_scope_digest;
+    std::string coverage_handoff_digest;
+    std::vector<CoverageRepairRecord> coverage_repairs;
     AutonomyMode mode = AutonomyMode::propose;
     AutonomyPolicy policy;
     std::vector<AutonomyQueueItem> items;
@@ -203,7 +217,9 @@ AutonomyQueue make_coverage_autonomy_queue(
 void reconcile_coverage_autonomy_queue(
     AutonomyQueue& queue,
     const AleaCoverageCertificate& replacement,
-    std::string replacement_path);
+    std::string replacement_path,
+    std::string source_path = {},
+    const std::string& repair_log = {});
 void execute_autonomy_queue(Session& session,
                             AutonomyQueue& queue,
                             const AutonomyPolicy& policy);

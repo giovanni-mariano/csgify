@@ -7,6 +7,18 @@ void geometry algorithm.
 
 ## Command
 
+To decompose and add voids in a single run, use the in-memory CAD-to-Alea
+handoff:
+
+```sh
+csgify decompose-apply input.step --out geometry-with-voids.i \
+  --with-voids --report conversion.json
+```
+
+This uses the model's rectangular bounds with the default margin. The report
+records the successful coverage check and its digest. Decision logs and
+recipes preserve the option.
+
 Run this on an exact, already simplified/decomposed STEP model:
 
 ```sh
@@ -31,7 +43,14 @@ csgify voids final.step --out coverage.json \
 `--scratch-bytes` bounds libalea's parallel classification scratch allocation;
 it is not a whole-process RSS limit. Zero deliberately forces serial void
 classification. `--samples N` controls a deterministic `N x N x N`
-complete-ownership lattice. Elapsed time is not limited by this command.
+complete-ownership lattice. Each axis uses a fixed offset inside each
+sampling bin to avoid repeatedly probing symmetric partition boundaries.
+Elapsed time is not limited by this command.
+
+`--bounds`, explicit `--min-size`, and coverage certificate bounds use the
+source model's working length unit. Omitting `--min-size` uses libalea's
+default. The MCNP deck uses centimeters, and the exterior graveyard has zero
+neutron and photon importance.
 
 ## Safety meaning
 
@@ -63,15 +82,17 @@ one component.
 ## Persistence and resume
 
 With `--project`, csgify creates a deterministic `alea_void_generate_v1` job.
-The final Alea/MCNP geometry and the versioned
+The geometry of a certified deck and the versioned
 `csgify.alea-coverage-certificate` are immutable, content-addressed artifacts.
 The conversion cache key includes the handoff contract, domain, and complete
 void policy. Repeating the same command validates and reuses those artifacts
 without repeating void generation. A policy or geometry change produces a new
-job and cache entry.
+job and cache entry. A blocked result stores the certificate alone and leaves
+the requested deck path untouched.
 
 The certificate records:
 
+- source STEP digest, project identity (when used), and source length scale;
 - domain, policy, handoff, and certificate digests;
 - material, intentional-void, graveyard, fill, and reused-universe counts;
 - an estimate of duplicated definition cells avoided through hierarchy reuse;
@@ -94,5 +115,14 @@ the Qt path adds searchable blocker and evidence panels without exposing a
 button that can authorize unsafe geometry.
 
 `csgify coverage queue` maps blocking findings into the standard persistent
-autonomy queue. A later valid certificate can reconcile the queue and mark only
-findings that actually disappeared as `verified resolved`.
+autonomy queue. To close a finding, regenerate a certified result for the
+same project, domain ID, bounds, units and verification settings. For the
+same STEP, the handoff must also match. For changed geometry, pass
+`--repair-log decisions.jsonl` with `--resume`. The log must identify a
+successful STEP export from the queued source, its revised document, and the
+bytes that the replacement certificate covers. Use `--source` if the export
+has moved. A partially blocked replacement keeps previous findings open.
+
+Coverage commands require certificate schema 1.2. For older artifacts, run
+`csgify voids` on the baseline STEP and create a fresh coverage queue. An external CAD edit with no matching csgify export
+record starts a new review queue.

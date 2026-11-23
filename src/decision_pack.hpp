@@ -13,6 +13,7 @@ struct DecisionPackOptions {
     std::string output_dir;
     std::string target_id;
     std::size_t max_packets = 0; // 0 means no explicit limit.
+    bool include_step = false;
 };
 
 struct DecisionPackResult {

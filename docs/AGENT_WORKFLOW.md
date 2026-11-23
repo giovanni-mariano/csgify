@@ -389,12 +389,24 @@ print("decomposed=" .. summary.decomposed .. ", removed=" .. summary.removed
       .. ", remaining=" .. summary.remaining)
 ```
 
-Decision packets (CLI: `decision-pack`):
+Use `--include-step` to attach the isolated CAD geometry to each applicable
+decision packet.
+
+```bash
+csgify decision-pack model.step --target solid:7 --include-step --out decisions/
+```
+
+The packet links to `target.step`, an AP242 export of the solid or decomposition
+piece in its model placement. A face decision exports the owning solid.
+`manifest.json` records the exported body's original ID in `geometry.shape_id`.
+
+From Lua, set `include_step = true`.
 
 ```lua
 local result = s:write_decision_pack("doc:1", "decisions/", {
     target_id  = "solid:7",                  -- optional: limit to one target
     max_packets = 10,                        -- 0 = no limit
+    include_step = true,
 })
 if not result.ok then error(result.error) end
 print("packets written: " .. result.packets_written)

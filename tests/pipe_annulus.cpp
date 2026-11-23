@@ -1,4 +1,5 @@
 #include "engine_model.hpp"
+#include "session_view.hpp"
 #include "csgify/project_store.hpp"
 #include "csgify/fixed_point.hpp"
 #include "csgify/session.hpp"
@@ -10,10 +11,17 @@
 #include <string>
 #include <filesystem>
 
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
+#include <BRepPrimAPI_MakeHalfSpace.hxx>
 #include <gp_Ax2.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Trsf.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <STEPControl_StepModelType.hxx>
 #include <STEPControl_Writer.hxx>
@@ -23,6 +31,95 @@ namespace {
 int fail(const char* message) {
     std::cerr << "pipe_annulus: " << message << "\n";
     return EXIT_FAILURE;
+}
+
+TopoDS_Shape make_mitered_pipe() {
+    const gp_Pnt joint(0, 0, 0);
+    const TopoDS_Face seam =
+        BRepBuilderAPI_MakeFace(gp_Pln(joint, gp_Dir(1, 0, 1)),
+                                -40, 40, -40, 40).Face();
+    const gp_Pnt inlet(0, 0, -15);
+    const gp_Pnt outlet(15, 0, 0);
+    const auto make_elbow = [&](double radius) -> TopoDS_Shape {
+        const auto clip = [&](const gp_Pnt& end, const gp_Dir& direction) {
+            const auto cylinder =
+                BRepPrimAPI_MakeCylinder(gp_Ax2(end, direction), radius, 20).Solid();
+            BRepAlgoAPI_Common common(cylinder,
+                BRepPrimAPI_MakeHalfSpace(seam, end).Solid());
+            return common.IsDone() ? common.Shape() : TopoDS_Shape{};
+        };
+        const TopoDS_Shape leg_a = clip(inlet, gp_Dir(0, 0, 1));
+        const TopoDS_Shape leg_b = clip(outlet, gp_Dir(-1, 0, 0));
+        if (leg_a.IsNull() || leg_b.IsNull()) return {};
+        BRepAlgoAPI_Fuse fuse(leg_a, leg_b);
+        return fuse.IsDone() ? fuse.Shape() : TopoDS_Shape{};
+    };
+
+    const TopoDS_Shape outer = make_elbow(4);
+    const TopoDS_Shape bore = make_elbow(2);
+    if (outer.IsNull() || bore.IsNull()) return {};
+    BRepAlgoAPI_Cut hollow(outer, bore);
+    if (!hollow.IsDone()) return {};
+
+    gp_Trsf placement;
+    placement.SetRotation(gp_Ax1(joint, gp_Dir(1, 2, 3)), 0.37);
+    placement.SetTranslationPart(gp_Vec(24, 36, 48));
+    return BRepBuilderAPI_Transform(hollow.Shape(), placement, true).Shape();
+}
+
+int test_mitered_pipe() {
+    const auto elbow = make_mitered_pipe();
+    const auto fixture_dir = std::filesystem::temp_directory_path();
+    const auto step = fixture_dir
+        / ("csgify-miter-elbow-" + std::to_string(::getpid()) + ".step");
+    STEPControl_Writer writer;
+    if (elbow.IsNull()
+        || writer.Transfer(elbow, STEPControl_AsIs) != IFSelect_RetDone
+        || writer.Write(step.string().c_str()) != IFSelect_RetDone) {
+        return fail("could not write mitered pipe fixture");
+    }
+
+    auto session = csgify::create_session();
+    const auto document = csgify::load_step(*session, step.string());
+    std::filesystem::remove(step);
+    const auto proposal = csgify::propose_decomposition(
+        *session, document + "/solid:1");
+    if (!proposal.ok || proposal.candidates.empty()) {
+        return fail("mitered pipe produced no usable proposal");
+    }
+    const auto& best = proposal.candidates.front();
+    const auto joint_count = std::count_if(
+        proposal.candidates.begin(), proposal.candidates.end(), [](const auto& candidate) {
+            return candidate.tool_kind == "miter_joint_plane";
+        });
+    if (joint_count != 1 || best.tool_kind != "miter_joint_plane"
+        || best.piece_count != 2 || best.exact_piece_count != 2) {
+        return fail("miter seam was not the best exact two-piece cut");
+    }
+    const auto preview = csgify::collect_decomposition_preview(*session, best);
+    if (!preview.ok || !preview.summary_matches || !preview.partition_exact) {
+        return fail("miter seam failed exact partition certification");
+    }
+
+    csgify::FixedPointDecompositionPolicy policy;
+    policy.max_target_depth = 1;
+    const auto fixed = csgify::decompose_to_fixed_point(*session, document, policy);
+    if (!fixed.command.ok || !fixed.summary.exact || fixed.summary.actions_applied != 1
+        || fixed.summary.splitter_calls != 1
+        || fixed.summary.final_state.active_piece_count != 2) {
+        return fail("fixed-point did not resolve the mitered pipe in one cut");
+    }
+    auto deck = step;
+    deck.replace_extension(".i");
+    const auto emitted = csgify::emit_document(
+        *session, document, deck.string(), csgify::ReportIdMode::local, {}, true);
+    std::filesystem::remove(deck);
+    if (!emitted.ok) {
+        for (const auto& diagnostic : emitted.report.diagnostics)
+            std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+        return fail("mitered pipe failed in-memory void generation");
+    }
+    return EXIT_SUCCESS;
 }
 } // namespace
 
@@ -123,6 +220,15 @@ int main() {
         || std::abs(converted.report.total_volume - expected) > 1.0e-6) {
         return fail("recognized pipe did not convert exactly");
     }
+    const gp_Pnt mid = base.Translated(gp_Vec(axis) * 10.0);
+    const gp_Dir radial = axis.Crossed(gp_Dir(0, 0, 1));
+    const gp_Pnt wall = mid.Translated(gp_Vec(radial) * 4.0);
+    if (alea_find_cell(converted.system.get(),
+                       wall.X() / 10, wall.Y() / 10, wall.Z() / 10) < 0
+        || alea_find_cell(converted.system.get(),
+                          mid.X() / 10, mid.Y() / 10, mid.Z() / 10) >= 0) {
+        return fail("translated oblique pipe did not emit its wall and bore in cm");
+    }
 
     csgify::CadModel cylinder_model;
     cylinder_model.root = outer;
@@ -200,5 +306,5 @@ int main() {
             reversed_model, "solid:1", options)) {
         return fail("reversed-axis conical pipe was not reconstructed exactly");
     }
-    return EXIT_SUCCESS;
+    return test_mitered_pipe();
 }

@@ -16,6 +16,8 @@
 #include <functional>
 #include <string>
 
+class TopoDS_Shape;
+
 namespace csgify {
 
 struct CadModel;
@@ -36,5 +38,9 @@ enum class StepExportStatus {
 // written to stderr.
 int export_step(const CadModel& model, const std::string& output_path,
                 StepExportProgressCallback progress = {});
+
+// Write one isolated CAD shape as AP242, preserving its placement and scale.
+int export_step_shape(const TopoDS_Shape& shape, const std::string& name,
+                      double length_unit_to_mm, const std::string& output_path);
 
 } // namespace csgify

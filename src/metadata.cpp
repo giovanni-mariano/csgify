@@ -53,6 +53,20 @@ const char* metadata_review_state_name(MetadataReviewState state) {
     return "informational";
 }
 
+int transport_material_number(const MaterialDefinition& material) {
+    const std::size_t separator = material.id.find_last_of(':');
+    const std::string digits = separator == std::string::npos
+        ? material.id : material.id.substr(separator + 1);
+    if (digits.empty()) return 0;
+    long long value = 0;
+    for (const char ch : digits) {
+        if (ch < '0' || ch > '9') return 0;
+        value = value * 10 + (ch - '0');
+        if (value > std::numeric_limits<int>::max()) return 0;
+    }
+    return value > 0 ? static_cast<int>(value) : 0;
+}
+
 const char* material_phase_name(MaterialPhase phase) {
     switch (phase) {
     case MaterialPhase::solid: return "solid";

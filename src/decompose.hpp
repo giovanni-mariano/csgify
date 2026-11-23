@@ -6,15 +6,38 @@
 
 #include "csgify/engine.hpp"
 
+#include <cstddef>
+#include <optional>
 #include <vector>
 
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Solid.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Pln.hxx>
 
 namespace csgify::detail {
 
+// Plane through the extreme generators of a partial cylinder or cone.
+std::optional<gp_Pln> arc_chord_plane(const TopoDS_Face& face);
+
 double solid_box_span(const TopoDS_Solid& solid);
+
+// Return false when a plane cannot produce pieces on both sides within the
+// splitting tolerance. An inconclusive bound leaves the plane eligible.
+bool plane_can_split_solid(const TopoDS_Solid& solid, const gp_Pln& plane,
+                           double tolerance);
+
+// Extend an axial cutter list with planes through shared circular edges of
+// coaxial curved faces.
+void append_circular_seam_planes(const TopoDS_Solid& solid, const gp_Ax1& axis,
+                                 const ConversionOptions& options,
+                                 std::vector<gp_Pln>& planes);
+
+// Find section planes at circular or elliptical joins between equal-radius,
+// non-parallel cylindrical faces of a solid.
+std::vector<gp_Pln> miter_joint_planes(const TopoDS_Solid& solid,
+                                      const ConversionOptions& options,
+                                      std::size_t limit);
 
 std::vector<TopoDS_Solid> split_solid_by_planar_faces(const TopoDS_Solid& solid,
                                                       const ConversionOptions& options,

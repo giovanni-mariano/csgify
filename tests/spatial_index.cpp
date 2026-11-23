@@ -40,7 +40,7 @@ int main() {
 
     csgify::ProjectStore project(root);
     assert(project.open(&error));
-    assert(project.schema_version(&error) == 8);
+    assert(project.schema_version(&error) == 9);
     const std::vector<csgify::SpatialEntry> entries = {
         entry("solid:a", "instance_solid", 0.0, 1.0),
         entry("solid:b", "instance_solid", 0.5, 2.0),

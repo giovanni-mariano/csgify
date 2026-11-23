@@ -3,6 +3,8 @@
 
 #include "engine_model.hpp"
 #include "engine_internal.hpp"
+#include "analytic_surface.hpp"
+#include "curved_cell.hpp"
 #include "coalesce_internal.hpp"
 #include "occt_boolean.hpp"
 
@@ -141,11 +143,9 @@ bool certified_convex_fuse(const TopoDS_Solid& left,
                            TopoDS_Solid* result) {
     TopoDS_Shape shape;
     try {
-        BRepAlgoAPI_Fuse fuse;
-        detail::build_binary_boolean(
-            fuse, left, right, options.linear_tolerance);
-        if (!fuse.IsDone()) return false;
-        shape = fuse.Shape();
+        shape = detail::binary_boolean_shape<BRepAlgoAPI_Fuse>(
+            "fuse", left, right, options.linear_tolerance);
+        if (shape.IsNull()) return false;
         ShapeUpgrade_UnifySameDomain unify(shape, true, true, true);
         unify.Build();
         if (!unify.Shape().IsNull()) shape = unify.Shape();
@@ -177,6 +177,25 @@ bool certified_convex_fuse(const TopoDS_Solid& left,
             replacements)) {
         return false;
     }
+    // A valid CAD fuse can lose a separating face that the MCNP expression
+    // still needs. Keep the original fragments when the fused expression
+    // would cover a different region.
+    CurvedCellBounds bounds;
+    std::size_t face_index = 0;
+    for (TopExp_Explorer it(fused, TopAbs_FACE); it.More(); it.Next()) {
+        const auto face = TopoDS::Face(it.Current());
+        AnalyticSurface surface;
+        if (!analytic_surface_from_face(face, 100000, ++face_index, scratch, false,
+                                        &surface, replacements)) return false;
+        if (const auto* replacement = find_face_replacement(replacements, 100000, face_index)) {
+            if (replacement->kind != SplineFitKind::none) return false;
+        }
+        const int sense = surface.signed_distance_at(interior) <= options.linear_tolerance ? -1 : 1;
+        record_cell_face(bounds, fused, face, sense,
+                         sense > 0 && surface.kind == AnalyticSurfaceKind::quadric);
+    }
+    std::string error;
+    if (bounds.needs_check && !certify_curved_cell(fused, bounds, options, error)) return false;
     *result = fused;
     return true;
 }
@@ -297,6 +316,7 @@ std::vector<TopoDS_Solid> coalesce_local_partition(
     const std::vector<TopoDS_Solid>& pieces,
     const std::string& source_solid_id,
     const ConversionOptions& options) {
+    if (!options.coalesce_fragments) return pieces;
     std::vector<DecomposedSolidPiece> records;
     records.reserve(pieces.size());
     std::vector<const DecomposedSolidPiece*> input;
@@ -319,6 +339,7 @@ std::vector<TopoDS_Solid> coalesce_local_partition(
 
 std::size_t coalesce_decomposed_pieces(CadModel& model,
                                        const ConversionOptions& options) {
+    if (!options.coalesce_fragments) return 0;
     std::map<std::string, std::vector<std::size_t>> groups;
     for (std::size_t i = 0; i < model.decomposed_pieces.size(); ++i) {
         const DecomposedSolidPiece& piece = model.decomposed_pieces[i];

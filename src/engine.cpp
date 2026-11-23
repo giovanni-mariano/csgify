@@ -12,6 +12,7 @@
 #include "engine_internal.hpp"
 
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -99,8 +100,24 @@ VolumeComparison compare_step_volumes(const std::string& original_path,
     return comparison;
 }
 
-int export_mcnp(alea_system_t* system, const std::string& output_path) {
-    return mcnp_export_system(system, output_path.c_str());
+int export_mcnp(alea_system_t* system, const std::string& output_path,
+                int exterior_graveyard_cell_id) {
+    if (exterior_graveyard_cell_id == 0) {
+        return mcnp_export_system(system, output_path.c_str());
+    }
+    const std::unique_ptr<mcnp_model_t, decltype(&mcnp_model_destroy)>
+        model(mcnp_model_wrap(system), &mcnp_model_destroy);
+    if (!model) return -1;
+    for (std::size_t index = 0; index < alea_cell_count(system); ++index) {
+        if (alea_get_cell_id(system, static_cast<int>(index))
+            != exterior_graveyard_cell_id) continue;
+        mcnp_cell_params_t* params = mcnp_cell_params(model.get(), index);
+        if (!params) return -1;
+        params->imp_n = params->imp_p = 0.0;
+        params->has_imp_n = params->has_imp_p = 1;
+        return mcnp_export(model.get(), output_path.c_str());
+    }
+    return -1;
 }
 
 } // namespace csgify

@@ -14,7 +14,7 @@ namespace csgify {
 inline constexpr const char* kAleaCoverageSchema =
     "csgify.alea-coverage-certificate";
 inline constexpr std::size_t kAleaCoverageSchemaMajor = 1;
-inline constexpr std::size_t kAleaCoverageSchemaMinor = 1;
+inline constexpr std::size_t kAleaCoverageSchemaMinor = 2;
 
 struct AleaVoidDomain {
     std::string domain_id = "domain:modeled";
@@ -23,7 +23,7 @@ struct AleaVoidDomain {
 
 struct AleaVoidPolicy {
     int max_depth = 8;
-    double min_size = 0.0;
+    double min_size = 0.0; // Source CAD units. Zero selects libalea's default.
     int probes_per_axis = 3;
     std::size_t requested_workers = 0;
     std::uint64_t max_parallel_scratch_bytes = 0;
@@ -82,6 +82,9 @@ struct AleaCoverageCertificate {
     std::string producer_version;
     std::string libalea_version;
     std::string handoff_contract_digest;
+    std::string source_digest;
+    std::string project_id;  // Empty for standalone certificates.
+    double source_length_unit_to_mm = 1.0;
     std::string domain_digest;
     std::string policy_digest;
     std::string certificate_digest;
@@ -104,6 +107,7 @@ struct AleaCoverageCertificate {
     AleaVoidExecutionEvidence execution;
     AleaCoverageEvidence coverage;
     std::vector<int> void_cell_ids;
+    // The final ID is the exterior region. Earlier IDs are transport voids.
     std::vector<int> graveyard_cell_ids;
     std::vector<std::string> limitations;
     std::vector<Diagnostic> diagnostics;
@@ -136,7 +140,8 @@ bool generate_alea_domain_voids(alea_system_t* system,
                                 const AleaVoidDomain& domain,
                                 const AleaVoidPolicy& policy,
                                 AleaCoverageCertificate* certificate,
-                                std::string* error = nullptr);
+                                std::string* error = nullptr,
+                                const std::string& project_id = {});
 
 bool validate_alea_coverage_certificate(
     const AleaCoverageCertificate& certificate,

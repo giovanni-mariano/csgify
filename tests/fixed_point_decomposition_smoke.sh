@@ -12,6 +12,18 @@ fail() {
 }
 
 step="$fixtures/l_shape.step"
+proposal="$outdir/plane-proposal.json"
+"$exe" propose decompose solid:1 "$step" --report "$proposal" >/dev/null 2>&1 \
+    || fail "L-shape proposal failed"
+python3 - "$proposal" <<'PY' || fail "planar split prescreen lost a valid cut"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    candidates = json.load(stream)["candidates"]
+assert sum(any(d["code"] == "decomposition_plane_cannot_split"
+               for d in c["diagnostics"]) for c in candidates) == 6, candidates
+assert sum(c["piece_count"] == 2 for c in candidates) == 2, candidates
+PY
+
 deck="$outdir/fixed_point.i"
 review="$outdir/fixed_point.step"
 report="$outdir/fixed_point.json"
@@ -23,7 +35,7 @@ rm -f "$deck" "$review" "$report" "$log" "$progress" "$recipe" "$replay_deck"
 
 "$exe" decompose-apply "$step" --out "$deck" --out-step "$review" \
     --report "$report" --log "$log" --progress-json "$progress" \
-    --fixed-point >/dev/null 2>&1 \
+    --fixed-point --with-voids >/dev/null 2>&1 \
     || fail "fixed-point L-shape run failed"
 
 [[ -s "$deck" ]] || fail "MCNP deck missing"
@@ -48,7 +60,12 @@ s = r["summary"]
 assert r["ok"], r
 assert s["solids_requiring_decomposition"] == 0, s
 assert s["spline_faces"] == 0, s
+assert any(d["code"] == "alea_void_coverage_certified" for d in r["diagnostics"]), r
 PY
+grep -q 'IMP:N=0 IMP:P=0.*graveyard-domain' "$deck" \
+    || fail "one-pass conversion did not emit a terminating graveyard"
+grep -q 'csgify:id=solid:1' "$deck" \
+    || fail "one-pass conversion lost the original CAD identity"
 
 "$exe" compact "$log" --out "$recipe" >/dev/null 2>&1 \
     || fail "compaction failed"

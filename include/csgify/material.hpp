@@ -25,6 +25,9 @@ struct MaterialDefinition {
     StringId composition_reference = kInvalidStringId;
 };
 
+// Positive numeric suffix used by the transport deck, or zero for an invalid ID.
+int transport_material_number(const MaterialDefinition& material);
+
 const char* material_phase_name(MaterialPhase phase);
 
 } // namespace csgify

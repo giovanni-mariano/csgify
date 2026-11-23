@@ -141,16 +141,21 @@ add_library(csgify_engine
     src/decision_log.cpp
     src/decomposition_ledger.cpp
     src/decompose.cpp
+    src/decomposition_worker.cpp
+    src/curved_cell.cpp
+    src/geometry_readback.cpp
     src/emit.cpp
     src/engine.cpp
     src/engine_internal.cpp
     src/fixed_point.cpp
     src/fitted_candidates.cpp
     src/hole_fill.cpp
+    src/host_heal.cpp
     src/import.cpp
     src/lua_runner.cpp
     src/local_partition.cpp
     src/local_overlap.cpp
+    src/material_inventory.cpp
     src/metadata.cpp
     src/medium.cpp
     src/operation_registry.cpp
@@ -222,6 +227,9 @@ if(CSGIFY_OCCT_TKOPENGL)
         set_target_properties(csgify PROPERTIES AUTOMOC ON)
         target_sources(csgify PRIVATE
             src/viewer_qt.cpp
+            src/qt/material_inventory_dialog.cpp
+            src/qt/circuit_fill_editor.cpp
+            src/qt/bore_fill_dialog.cpp
             src/qt/cad_job_controller.cpp
             src/qt/cad_job_controller.hpp
             src/qt/agent_conversation_dock.cpp
@@ -365,6 +373,9 @@ if(BUILD_TESTING)
     target_link_options(csgify_medium_request PRIVATE
         "$<$<PLATFORM_ID:Linux>:-Wl,--disable-new-dtags>")
     add_test(NAME csgify_medium_request COMMAND csgify_medium_request)
+    add_test(NAME csgify_fill_pipe_cli
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fill_pipe_cli.py"
+                "$<TARGET_FILE:csgify>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
     add_executable(csgify_medium_network tests/medium_network.cpp)
     target_include_directories(csgify_medium_network PRIVATE
@@ -436,6 +447,9 @@ if(BUILD_TESTING)
         add_executable(csgify_qt_decision_widget
             tests/qt_decision_widget.cpp
             src/viewer_qt.cpp
+            src/qt/material_inventory_dialog.cpp
+            src/qt/circuit_fill_editor.cpp
+            src/qt/bore_fill_dialog.cpp
             src/qt/cad_job_controller.cpp
             src/qt/cad_job_controller.hpp
             src/qt/agent_conversation_dock.cpp
@@ -469,7 +483,12 @@ if(BUILD_TESTING)
             NAME csgify_qt_decision_widget
             COMMAND "$<TARGET_FILE:csgify_qt_decision_widget>"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/l_shape.step")
-        set_tests_properties(csgify_qt_decision_widget PROPERTIES
+        add_test(NAME csgify_qt_fill_bore COMMAND csgify_qt_decision_widget
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/straight_annular_pipe.step" --fill-bore)
+        add_test(NAME csgify_qt_fill_circuit COMMAND csgify_qt_decision_widget --fill-circuit)
+        add_test(NAME csgify_qt_heal_bore COMMAND csgify_qt_decision_widget
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bolt_hole.step" --heal-bore)
+        set_tests_properties(csgify_qt_decision_widget csgify_qt_fill_bore csgify_qt_fill_circuit csgify_qt_heal_bore PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 60)
 
@@ -684,6 +703,14 @@ if(BUILD_TESTING)
         INSTALL_RPATH "${OpenCASCADE_LIBRARY_DIR}")
     target_link_options(csgify_shell_difference PRIVATE
         "$<$<PLATFORM_ID:Linux>:-Wl,--disable-new-dtags>")
+
+    add_executable(csgify_mcnp_readback tests/mcnp_readback.cpp)
+    target_include_directories(csgify_mcnp_readback PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        ${OpenCASCADE_INCLUDE_DIR})
+    target_link_libraries(csgify_mcnp_readback PRIVATE csgify_engine Alea::MCNP)
+    add_test(NAME csgify_mcnp_readback COMMAND csgify_mcnp_readback)
+    add_test(NAME csgify_host_bore_healing COMMAND csgify_mcnp_readback --heal-bore)
 
     add_executable(csgify_pipe_annulus tests/pipe_annulus.cpp)
     target_include_directories(csgify_pipe_annulus PRIVATE

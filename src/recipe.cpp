@@ -595,10 +595,9 @@ bool emit_solid_op(std::ostream& out, const Decision& d) {
             values[i] = it->second->as_number();
         }
         emit_comment(out, d);
-        out << "s:decompose_by_plane(" << quoted_id
-            << ", " << values[0] << ", " << values[1] << ", " << values[2]
-            << ", " << values[3] << ", " << values[4] << ", " << values[5]
-            << ")\n";
+        out << "s:decompose_by_plane(" << quoted_id;
+        for (double value : values) out << ", " << format_double(value);
+        out << ")\n";
         return true;
     }
     if (d.op == "decompose_by_planes") {
@@ -629,9 +628,11 @@ bool emit_solid_op(std::ostream& out, const Decision& d) {
                 }
                 values[k] = it->second->as_number();
             }
-            out << "  { origin = {" << values[0] << ", " << values[1]
-                << ", " << values[2] << "}, normal = {" << values[3]
-                << ", " << values[4] << ", " << values[5] << "} }";
+            out << "  { origin = {" << format_double(values[0]) << ", "
+                << format_double(values[1]) << ", " << format_double(values[2])
+                << "}, normal = {" << format_double(values[3]) << ", "
+                << format_double(values[4]) << ", " << format_double(values[5])
+                << "} }";
             if (i + 1 < plane_count) out << ",";
             out << "\n";
         }
@@ -658,10 +659,9 @@ bool emit_solid_op(std::ostream& out, const Decision& d) {
             }
             if (has_plane) {
                 emit_comment(out, d);
-                out << "s:decompose_by_plane(" << quoted_id
-                    << ", " << values[0] << ", " << values[1] << ", " << values[2]
-                    << ", " << values[3] << ", " << values[4] << ", " << values[5]
-                    << ")\n";
+                out << "s:decompose_by_plane(" << quoted_id;
+                for (double value : values) out << ", " << format_double(value);
+                out << ")\n";
                 return true;
             }
         }
@@ -890,9 +890,14 @@ std::string load_step_options_table(const Decision& d) {
     add_bool("allow_overlaps");
     add_bool("check_overlaps");
     add_bool("heal_shape");
+    add_bool("split_union_cells");
+    add_bool("coalesce_fragments");
     add_string("unit_override");
     add_num("unit_scale_to_mm_override");
     add_string("normalize_to_unit");
+    add_string("material_map_path");
+    add_string("repair_solid_id");
+    add_num("repair_max_tolerance");
     add_num("overlap_volume_threshold");
     add_num("overlap_volume_fraction");
     add_string("mcnp_domain_id");
@@ -921,7 +926,11 @@ bool emit_document_op(std::ostream& out, const Decision& d, const std::string& d
     if (d.op == "emit_mcnp") {
         auto it = d.params.find("output_path");
         const std::string outpath = it != d.params.end() ? it->second->as_string() : "";
-        out << "s:emit(" << doc_var << ", \"" << lua_escape(outpath) << "\")\n";
+        out << "s:emit(" << doc_var << ", \"" << lua_escape(outpath) << "\"";
+        auto with_voids = d.params.find("with_voids");
+        if (with_voids != d.params.end() && with_voids->second->as_bool())
+            out << ", {with_voids = true}";
+        out << ")\n";
         return true;
     }
     if (d.op == "export_step") {
@@ -952,6 +961,30 @@ bool emit_document_op(std::ostream& out, const Decision& d, const std::string& d
             << lua_escape(id->second->as_string()) << "\", phase = \""
             << lua_escape(phase->second->as_string()) << "\", density = "
             << format_double(density->second->as_number()) << " })\n";
+        return true;
+    }
+    if (d.op == "heal_bores") {
+        const auto text = [&](const char* key) {
+            const auto it = d.params.find(key);
+            return it == d.params.end() ? std::string{} : lua_escape(it->second->as_string());
+        };
+        out << "assert(s:heal_bores(" << doc_var << ", {\"" << text("bore_face") << "\"";
+        const auto second = text("second_bore_face");
+        if (!second.empty()) out << ", \"" << second << "\"";
+        out << "}, {hardware_id = \"" << text("hardware_id") << "\", ";
+        for (const char* field : {"global_limit", "body_limit", "action_limit",
+                                  "global_added_limit", "global_removed_limit",
+                                  "body_added_limit", "body_removed_limit"}) {
+            const auto it = d.params.find(std::string("approximation_") + field);
+            out << "approx_" << field << " = "
+                << format_double(it == d.params.end() ? 0.0 : it->second->as_number()) << ", ";
+        }
+        for (const char* field : {"require_containment_preservation", "require_topology_preservation"}) {
+            const auto it = d.params.find(field);
+            out << field << " = "
+                << (it == d.params.end() || it->second->as_bool(true) ? "true" : "false") << ", ";
+        }
+        out << "}, s:document_revision(" << doc_var << "), true).ok)\n";
         return true;
     }
     if (d.op == "apply_contained_medium"
@@ -1043,6 +1076,11 @@ bool emit_document_op(std::ostream& out, const Decision& d, const std::string& d
             << (pockets != d.params.end() && pockets->second->as_bool()
                     ? "true" : "false");
         if (d.op == "apply_contained_medium") {
+            if (!value("new_material_phase").empty()) {
+                out << ", new_material_phase = \"" << lua_escape(value("new_material_phase"))
+                    << "\", new_material_density_g_cm3 = "
+                    << format_double(number("new_material_density_g_cm3", 0.0));
+            }
             const auto approved = d.params.find("user_approved");
             out << ", user_approved = "
                 << (approved != d.params.end() && approved->second->as_bool()

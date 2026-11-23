@@ -313,6 +313,7 @@ public:
     // inspection paths whose user-facing contract is read-only.
     bool open_read_only(std::string* error = nullptr);
     bool is_open() const;
+    std::string project_identity(std::string* error = nullptr) const;
     int schema_version(std::string* error = nullptr) const;
 
     bool persist_snapshot(const ProjectSnapshot& snapshot,

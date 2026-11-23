@@ -965,13 +965,10 @@ OverlapIntersectionEvidence intersection_volume(const TopoDS_Shape& a,
                                                 const TopoDS_Shape& b) {
     OverlapIntersectionEvidence result;
     try {
-        BRepAlgoAPI_Common common;
-        build_binary_boolean(common, a, b);
-        if (common.IsDone()) {
+        const auto common = binary_boolean_shape<BRepAlgoAPI_Common>("common", a, b);
+        if (!common.IsNull()) {
             result.known = true;
-            if (!common.Shape().IsNull()) {
-                result.volume = shape_volume(common.Shape());
-            }
+            result.volume = shape_volume(common);
         }
     } catch (...) {
         result.known = false;
@@ -1172,7 +1169,8 @@ void detect_solid_overlaps(CadModel& model,
     report.performance.overlap_pair_cache_misses += uncached.size();
 
     const std::size_t worker_count = std::min(
-        std::max<std::size_t>(1, options.overlap_parallelism),
+        DecompositionDeadline::enabled()
+            ? 1 : std::max<std::size_t>(1, options.overlap_parallelism),
         uncached.size());
     if (worker_count <= 1) {
         for (const std::size_t candidate_index : uncached) {
@@ -1583,14 +1581,15 @@ AnalysisReport analyze_model(const CadModel& model,
             instances.emplace(instance.source_shape_id, &instance);
         }
     }
-    std::unordered_map<std::string, const AssemblyNode*> nodes_by_entry;
+    std::unordered_map<std::string, const AssemblyNode*> nodes_by_id;
     for (const AssemblyNode& node : model.assembly) {
         if (node.kind == "shape" && !node.label_entry.empty()) {
-            nodes_by_entry.emplace(node.label_entry, &node);
+            nodes_by_id.emplace(node.id, &node);
         }
     }
     struct CachedAnalysis {
         AnalyzedSolid solid;
+        std::size_t analytic_faces = 0, spline_faces = 0, requiring_decomposition = 0;
         std::vector<AnalyzedFace> faces;
         std::vector<Diagnostic> diagnostics;
         InstanceTransform transform;
@@ -1642,10 +1641,10 @@ AnalysisReport analyze_model(const CadModel& model,
         const auto instance_it = instances.find(id);
         if (instance_it != instances.end()) {
             instance = instance_it->second;
-        } else if (solid_metadata && !solid_metadata->component_entry.empty()) {
-            const auto node_it = nodes_by_entry.find(
-                solid_metadata->component_entry);
-            if (node_it != nodes_by_entry.end()) {
+        } else if (solid_metadata && !solid_metadata->assembly_node_id.empty()) {
+            const auto node_it = nodes_by_id.find(
+                solid_metadata->assembly_node_id);
+            if (node_it != nodes_by_id.end()) {
                 const auto semantic_instance = instances_by_id.find(
                     node_it->second->instance_id);
                 if (semantic_instance != instances_by_id.end()) {
@@ -1656,7 +1655,9 @@ AnalysisReport analyze_model(const CadModel& model,
         std::size_t definition_solid_ordinal = 0;
         if (instance) {
             definition_solid_ordinal =
-                ++occurrence_solid_ordinals[instance->id];
+                solid_metadata && solid_metadata->definition_body_ordinal
+                    ? solid_metadata->definition_body_ordinal
+                    : ++occurrence_solid_ordinals[instance->id];
             const auto definition_it = definitions.find(instance->definition_id);
             if (definition_it != definitions.end()
                 && definition_it->second->geometry_digest_verified
@@ -1694,6 +1695,7 @@ AnalysisReport analyze_model(const CadModel& model,
             });
         const auto cached = !analysis_cache_key.empty()
                 && !occurrence_has_face_replacement
+                && !contains_id(model.healed_solid_ids, id)
             ? analysis_cache.find(analysis_cache_key)
             : analysis_cache.end();
         if (cached != analysis_cache.end()) {
@@ -1741,9 +1743,11 @@ AnalysisReport analyze_model(const CadModel& model,
                     analysis_transform);
                 solid.face_ids.push_back(face.id);
                 ++report.faces_seen;
-                if (face.exact_csg_supported) ++report.analytic_faces;
                 report.faces.push_back(std::move(face));
             }
+            report.analytic_faces += source.analytic_faces;
+            report.spline_faces += source.spline_faces;
+            report.solids_requiring_decomposition += source.requiring_decomposition;
             solid.face_count = solid.face_ids.size();
             for (const Diagnostic& cached_diagnostic : source.diagnostics) {
                 Diagnostic diagnostic = cached_diagnostic;
@@ -1760,13 +1764,20 @@ AnalysisReport analyze_model(const CadModel& model,
         } else {
             const std::size_t face_start = report.faces.size();
             const std::size_t diagnostic_start = report.diagnostics.size();
+            const auto analytic_before = report.analytic_faces;
+            const auto spline_before = report.spline_faces;
+            const auto decomposition_before = report.solids_requiring_decomposition;
             inspect_solid(current_solid, solid_index,
                           model, options, report);
             if (!analysis_cache_key.empty() && !report.solids.empty()
                 && report.solids.back().id == id
-                && !occurrence_has_face_replacement) {
+                && !occurrence_has_face_replacement
+                && !contains_id(model.healed_solid_ids, id)) {
                 CachedAnalysis analysis;
                 analysis.solid = report.solids.back();
+                analysis.analytic_faces = report.analytic_faces - analytic_before;
+                analysis.spline_faces = report.spline_faces - spline_before;
+                analysis.requiring_decomposition = report.solids_requiring_decomposition - decomposition_before;
                 analysis.faces.assign(
                     report.faces.begin()
                         + static_cast<std::ptrdiff_t>(face_start),
@@ -1794,6 +1805,16 @@ AnalysisReport analyze_model(const CadModel& model,
     if (cancelled) {
         if (cancelled_out) *cancelled_out = true;
         return report;
+    }
+
+    for (const auto& id : model.healed_solid_ids) {
+        ProvenanceRecord provenance;
+        provenance.entity_id = id;
+        provenance.source_ids = {id};
+        provenance.operation = "heal_bores";
+        provenance.approximation = true;
+        provenance.exact = false;
+        report.provenance.push_back(std::move(provenance));
     }
 
     for (const SyntheticBody& body : model.synthetic_bodies) {

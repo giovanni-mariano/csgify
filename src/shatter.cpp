@@ -115,6 +115,8 @@ bool shatter_solid(CadModel& model,
     }
     if (topology.revolution.candidate
         && topology.revolution.full_revolution) {
+        if (topology.pipe_annulus.candidate
+            && decompose_solid_pipe_annulus(model, id, options)) return true;
         return decompose_solid_revolution(model, id, options);
     }
 

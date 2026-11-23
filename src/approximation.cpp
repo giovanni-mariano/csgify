@@ -79,14 +79,13 @@ bool cut_shape(const TopoDS_Shape& left,
         return false;
     }
     try {
-        BRepAlgoAPI_Cut cut;
-        detail::build_binary_boolean(cut, left, right);
-        if (!cut.IsDone() || cut.HasErrors()) {
+        const auto result = detail::binary_boolean_shape<BRepAlgoAPI_Cut>(
+            "cut", left, right);
+        if (result.IsNull()) {
             if (error_out) *error_out = "OCCT Boolean cut did not complete";
             return false;
         }
-        const TopoDS_Shape result = cut.Shape();
-        if (!result.IsNull() && !BRepCheck_Analyzer(result).IsValid()) {
+        if (!BRepCheck_Analyzer(result).IsValid()) {
             if (error_out) *error_out = "OCCT Boolean difference is invalid";
             return false;
         }

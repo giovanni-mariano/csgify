@@ -8,8 +8,8 @@
 #include "alea_backend.hpp"
 #include "analytic_surface.hpp"
 #include "decompose.hpp"
+#include "curved_cell.hpp"
 #include "engine_internal.hpp"
-#include "fnv.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +39,16 @@
 
 namespace csgify {
 namespace {
+
+ConversionOptions source_cell_options(const CadModel& model, const std::string& source,
+                                      const ConversionOptions& options) {
+    auto result = options;
+    if (const auto* material = detail::mapped_source_material(model, source)) {
+        result.default_material_id = material->mapped_material_id;
+        result.default_density = material->mapped_density;
+    }
+    return result;
+}
 
 void tag_alea_cell(alea_system_t* system,
                    int cell_index,
@@ -232,17 +242,28 @@ std::vector<alea_node_id_t> coalesce_intersection_terms(
     return result;
 }
 
+constexpr double kMillimetersPerCentimeter = 10.0;
+
+int add_scaled_quadric(alea_system_t* system, const QuadricCoefficients& q,
+                       double factor) {
+    // Substitute x_cad = x_cm / factor and multiply by factor squared.
+    return alea_quadric_surface(system, 0, q.a, q.b, q.c, q.d, q.e, q.f,
+                                q.g * factor, q.h * factor, q.i * factor,
+                                q.j * factor * factor);
+}
+
 bool add_face_halfspace(alea_system_t* sys,
-                        const TopoDS_Face& face,
+                        const TopoDS_Solid& solid, const TopoDS_Face& face,
                         const gp_Pnt& interior_point,
                         std::size_t solid_index,
                         std::size_t face_index,
                         const ConversionOptions& options,
                         ConversionReport& report,
-                        alea_node_id_t* node_out,
+                        alea_node_id_t* node_out, CurvedCellBounds& bounds,
                         const std::vector<FaceReplacement>* replacements = nullptr) {
     const std::string label = face_label(solid_index, face_index);
     AnalyticSurface surface;
+    const double factor = report.length_unit_to_mm / kMillimetersPerCentimeter;
 
     int surface_index = -1;
     if (!analytic_surface_from_face(face, solid_index, face_index, report, true,
@@ -255,46 +276,46 @@ bool add_face_halfspace(alea_system_t* sys,
         const gp_Pln plane = surface.plane;
         const gp_XYZ n = plane.Axis().Direction().XYZ();
         const double d = -n.Dot(plane.Location().XYZ());
-        surface_index = alea_plane_surface(sys, 0, n.X(), n.Y(), n.Z(), d);
+        surface_index = alea_plane_surface(sys, 0, n.X(), n.Y(), n.Z(), d * factor);
         break;
     }
     case AnalyticSurfaceKind::sphere: {
         const gp_Sphere sphere = surface.sphere;
         surface_index = alea_sphere_surface(sys, 0,
-                                            sphere.Location().X(),
-                                            sphere.Location().Y(),
-                                            sphere.Location().Z(),
-                                            sphere.Radius());
+                                            sphere.Location().X() * factor,
+                                            sphere.Location().Y() * factor,
+                                            sphere.Location().Z() * factor,
+                                            sphere.Radius() * factor);
         break;
     }
     case AnalyticSurfaceKind::quadric: {
-        const QuadricCoefficients& q = surface.quadric;
-        surface_index = alea_quadric_surface(sys, 0, q.a, q.b, q.c, q.d, q.e,
-                                             q.f, q.g, q.h, q.i, q.j);
+        surface_index = add_scaled_quadric(sys, surface.quadric, factor);
         break;
     }
     case AnalyticSurfaceKind::torus: {
         const gp_Torus torus = surface.torus;
-        const gp_Pnt location = torus.Location();
+        const gp_XYZ location = torus.Location().XYZ() * factor;
+        const double major = torus.MajorRadius() * factor;
+        const double minor = torus.MinorRadius() * factor;
         const gp_Dir direction = torus.Axis().Direction();
         if (std::abs(std::abs(direction.X()) - 1.0) <= 1.0e-10
             && std::abs(direction.Y()) <= 1.0e-10
             && std::abs(direction.Z()) <= 1.0e-10) {
             surface_index = alea_torus_x_surface(sys, 0,
                                                  location.X(), location.Y(), location.Z(),
-                                                 torus.MajorRadius(), torus.MinorRadius());
+                                                 major, minor);
         } else if (std::abs(std::abs(direction.Y()) - 1.0) <= 1.0e-10
                    && std::abs(direction.X()) <= 1.0e-10
                    && std::abs(direction.Z()) <= 1.0e-10) {
             surface_index = alea_torus_y_surface(sys, 0,
                                                  location.X(), location.Y(), location.Z(),
-                                                 torus.MajorRadius(), torus.MinorRadius());
+                                                 major, minor);
         } else if (std::abs(std::abs(direction.Z()) - 1.0) <= 1.0e-10
                    && std::abs(direction.X()) <= 1.0e-10
                    && std::abs(direction.Y()) <= 1.0e-10) {
             surface_index = alea_torus_z_surface(sys, 0,
                                                  location.X(), location.Y(), location.Z(),
-                                                 torus.MajorRadius(), torus.MinorRadius());
+                                                 major, minor);
         }
         break;
     }
@@ -317,7 +338,40 @@ bool add_face_halfspace(alea_system_t* sys,
     }
 
     *node_out = node;
+    if (const auto* replacement = find_face_replacement(replacements, solid_index, face_index)) {
+        if (replacement->kind != SplineFitKind::none) bounds.uses_fitted_face = true;
+    }
+    record_cell_face(bounds, solid, face, sense,
+                     sense > 0 && surface.kind == AnalyticSurfaceKind::quadric);
     return true;
+}
+
+alea_node_id_t bounded_intersection(alea_system_t* sys, const TopoDS_Solid& solid,
+                                    std::vector<alea_node_id_t>& nodes, CurvedCellBounds& bounds,
+                                    const ConversionOptions& options, ConversionReport& report,
+                                    std::size_t solid_index) {
+    // The CAD half-space reconstruction uses the native supports. Fitted
+    // faces follow the existing explicitly approved approximation path.
+    if (bounds.needs_check && !bounds.uses_fitted_face) {
+        std::string error;
+        if (!certify_curved_cell(solid, bounds, options, error)) {
+            add_diag(report, DiagnosticSeverity::error, "curved_cell_membership_uncertified",
+                     "The bounded CSG region could not be matched to the CAD solid: " + error,
+                     solid_label(solid_index));
+            return ALEA_NODE_ID_INVALID;
+        }
+        const double factor = report.length_unit_to_mm / kMillimetersPerCentimeter;
+        for (const gp_Pln& plane : bounds.planes) {
+            const gp_XYZ n = plane.Axis().Direction().XYZ();
+            const int surface = alea_plane_surface(sys, 0, n.X(), n.Y(), n.Z(),
+                                                   -n.Dot(plane.Location().XYZ()) * factor);
+            if (surface < 0) return ALEA_NODE_ID_INVALID;
+            const auto limit = alea_halfspace(sys, surface, 1);
+            if (limit == ALEA_NODE_ID_INVALID) return ALEA_NODE_ID_INVALID;
+            nodes.push_back(limit);
+        }
+    }
+    return alea_intersection_n(sys, nodes.data(), nodes.size());
 }
 
 bool convert_solid(alea_system_t* sys,
@@ -350,6 +404,7 @@ bool convert_solid(alea_system_t* sys,
         return false;
     }
     std::vector<alea_node_id_t> nodes;
+    CurvedCellBounds bounds;
     std::size_t face_index = 0;
 
     if (options.require_convex_cells
@@ -385,8 +440,8 @@ bool convert_solid(alea_system_t* sys,
     for (TopExp_Explorer face_exp(solid, TopAbs_FACE); face_exp.More(); face_exp.Next()) {
         ++face_index;
         alea_node_id_t node = ALEA_NODE_ID_INVALID;
-        if (!add_face_halfspace(sys, TopoDS::Face(face_exp.Current()), interior_point,
-                                solid_index, face_index, options, report, &node,
+        if (!add_face_halfspace(sys, solid, TopoDS::Face(face_exp.Current()), interior_point,
+                                solid_index, face_index, options, report, &node, bounds,
                                 replacements)) {
             return false;
         }
@@ -399,8 +454,10 @@ bool convert_solid(alea_system_t* sys,
         return false;
     }
 
-    const alea_node_id_t root = alea_intersection_n(sys, nodes.data(), nodes.size());
+    const auto diagnostics_before = report.diagnostics.size();
+    const auto root = bounded_intersection(sys, solid, nodes, bounds, options, report, solid_index);
     if (root == ALEA_NODE_ID_INVALID) {
+        if (report.diagnostics.size() > diagnostics_before) return false;
         add_diag(report, DiagnosticSeverity::error, "alea_intersection_failed",
                  alea_error()[0] ? alea_error() : "Alea rejected the face intersection.",
                  solid_label(solid_index));
@@ -449,12 +506,13 @@ alea_node_id_t build_piece_intersection_node(
         ConversionReport& report,
         const std::vector<FaceReplacement>* replacements) {
     std::vector<alea_node_id_t> nodes;
+    CurvedCellBounds bounds;
     std::size_t face_index = 0;
     for (TopExp_Explorer face_exp(solid, TopAbs_FACE); face_exp.More(); face_exp.Next()) {
         ++face_index;
         alea_node_id_t node = ALEA_NODE_ID_INVALID;
-        if (!add_face_halfspace(sys, TopoDS::Face(face_exp.Current()), interior_point,
-                                solid_index, face_index, options, report, &node,
+        if (!add_face_halfspace(sys, solid, TopoDS::Face(face_exp.Current()), interior_point,
+                                solid_index, face_index, options, report, &node, bounds,
                                 replacements)) {
             return ALEA_NODE_ID_INVALID;
         }
@@ -463,7 +521,7 @@ alea_node_id_t build_piece_intersection_node(
     if (nodes.empty()) {
         return ALEA_NODE_ID_INVALID;
     }
-    return alea_intersection_n(sys, nodes.data(), nodes.size());
+    return bounded_intersection(sys, solid, nodes, bounds, options, report, solid_index);
 }
 
 alea_node_id_t oriented_halfspace(alea_system_t* sys,
@@ -515,6 +573,7 @@ int axis_aligned_cone_surface(alea_system_t* sys,
 alea_node_id_t emit_synthetic_cone_node(alea_system_t* sys,
                                         const SyntheticBody& body,
                                         ConversionReport& report) {
+    const double factor = report.length_unit_to_mm / kMillimetersPerCentimeter;
     const double length = vec_len(body.height);
     if (length <= kEps || body.radius < 0.0 || body.top_radius < 0.0) {
         add_diag(report, DiagnosticSeverity::error, "invalid_synthetic_cone",
@@ -524,9 +583,10 @@ alea_node_id_t emit_synthetic_cone_node(alea_system_t* sys,
 
     if (std::abs(body.radius - body.top_radius) <= kEps) {
         const int surface_index = alea_rcc_surface(sys, 0,
-                                                   body.base.x, body.base.y, body.base.z,
-                                                   body.height.x, body.height.y, body.height.z,
-                                                   body.radius);
+                                                   body.base.x * factor, body.base.y * factor,
+                                                   body.base.z * factor, body.height.x * factor,
+                                                   body.height.y * factor, body.height.z * factor,
+                                                   body.radius * factor);
         return oriented_halfspace(sys, surface_index, -1.0, body.label, report);
     }
 
@@ -539,13 +599,10 @@ alea_node_id_t emit_synthetic_cone_node(alea_system_t* sys,
     const double tan_angle_squared = (radius_delta * radius_delta) / (length * length);
     const QuadricCoefficients side = cone_quadric(apex, axis, tan_angle_squared);
 
-    int side_surface = axis_aligned_cone_surface(sys, apex, axis,
+    int side_surface = axis_aligned_cone_surface(sys, scale(apex, factor), axis,
                                                  tan_angle_squared, 1.0e-10);
     if (side_surface < 0) {
-        side_surface = alea_quadric_surface(sys, 0,
-                                            side.a, side.b, side.c,
-                                            side.d, side.e, side.f,
-                                            side.g, side.h, side.i, side.j);
+        side_surface = add_scaled_quadric(sys, side, factor);
     }
     const alea_node_id_t side_node =
         oriented_halfspace(sys, side_surface, quadric_value(side, {interior.x, interior.y, interior.z}),
@@ -555,7 +612,8 @@ alea_node_id_t emit_synthetic_cone_node(alea_system_t* sys,
     }
 
     const double base_d = -dot(axis, body.base);
-    const int base_surface = alea_plane_surface(sys, 0, axis.x, axis.y, axis.z, base_d);
+    const int base_surface = alea_plane_surface(sys, 0, axis.x, axis.y, axis.z,
+                                               base_d * factor);
     const double base_value = dot(axis, interior) + base_d;
     const alea_node_id_t base_node =
         oriented_halfspace(sys, base_surface, base_value, body.label, report);
@@ -564,7 +622,8 @@ alea_node_id_t emit_synthetic_cone_node(alea_system_t* sys,
     }
 
     const double top_d = -dot(axis, top);
-    const int top_surface = alea_plane_surface(sys, 0, axis.x, axis.y, axis.z, top_d);
+    const int top_surface = alea_plane_surface(sys, 0, axis.x, axis.y, axis.z,
+                                              top_d * factor);
     const double top_value = dot(axis, interior) + top_d;
     const alea_node_id_t top_node =
         oriented_halfspace(sys, top_surface, top_value, body.label, report);
@@ -593,6 +652,7 @@ alea_node_id_t emit_synthetic_node(alea_system_t* sys,
                                    const CadModel& model,
                                    const SyntheticBody& body,
                                    ConversionReport& report) {
+    const double factor = report.length_unit_to_mm / kMillimetersPerCentimeter;
     int surface_index = -1;
 
     switch (body.kind) {
@@ -603,20 +663,21 @@ alea_node_id_t emit_synthetic_node(alea_system_t* sys,
             return ALEA_NODE_ID_INVALID;
         }
         surface_index = alea_box_surface(sys, 0,
-                                         body.bbox.xmin, body.bbox.xmax,
-                                         body.bbox.ymin, body.bbox.ymax,
-                                         body.bbox.zmin, body.bbox.zmax);
+                                         body.bbox.xmin * factor, body.bbox.xmax * factor,
+                                         body.bbox.ymin * factor, body.bbox.ymax * factor,
+                                         body.bbox.zmin * factor, body.bbox.zmax * factor);
         break;
     case SyntheticBodyKind::sphere:
         surface_index = alea_sphere_surface(sys, 0,
-                                            body.center.x, body.center.y, body.center.z,
-                                            body.radius);
+                                            body.center.x * factor, body.center.y * factor,
+                                            body.center.z * factor, body.radius * factor);
         break;
     case SyntheticBodyKind::cylinder:
         surface_index = alea_rcc_surface(sys, 0,
-                                         body.base.x, body.base.y, body.base.z,
-                                         body.height.x, body.height.y, body.height.z,
-                                         body.radius);
+                                         body.base.x * factor, body.base.y * factor,
+                                         body.base.z * factor, body.height.x * factor,
+                                         body.height.y * factor, body.height.z * factor,
+                                         body.radius * factor);
         break;
     case SyntheticBodyKind::cone:
         return emit_synthetic_cone_node(sys, body, report);
@@ -731,7 +792,8 @@ void emit_decomposed_pieces(alea_system_t* sys,
             if (!piece.active) continue;
             ++active_piece_count;
             const std::size_t idx = report_piece(piece);
-            convert_solid(sys, piece.solid, idx, options, report, 0, nullptr,
+            const auto cell_options = source_cell_options(model, piece.source_solid_id, options);
+            convert_solid(sys, piece.solid, idx, cell_options, report, 0, nullptr,
                           piece.source_solid_id);
         }
         if (active_piece_count > 0) {
@@ -756,11 +818,13 @@ void emit_decomposed_pieces(alea_system_t* sys,
 
     for (const std::string& key : order) {
         const std::vector<const DecomposedSolidPiece*>& pieces = groups[key];
+        const auto cell_options = source_cell_options(model, key, options);
 
         // Trial: build an intersection node for every piece in the group.
         std::vector<alea_node_id_t> piece_nodes;
         bool all_simple = true;
         ConversionReport scratch;
+        scratch.length_unit_to_mm = report.length_unit_to_mm;
         for (const DecomposedSolidPiece* piece : pieces) {
             GProp_GProps props;
             BRepGProp::VolumeProperties(piece->solid, props);
@@ -804,14 +868,14 @@ void emit_decomposed_pieces(alea_system_t* sys,
                              + " exact intersection term(s).",
                          key);
             }
-            int material_index = alea_find_material_by_id(sys, options.default_material_id);
+            int material_index = alea_find_material_by_id(sys, cell_options.default_material_id);
             if (material_index < 0) {
-                material_index = alea_add_material(sys, options.default_material_id);
+                material_index = alea_add_material(sys, cell_options.default_material_id);
             }
             const int cell_index = root != ALEA_NODE_ID_INVALID
                     && material_index >= 0
                 ? alea_add_cell(sys, 0, root, material_index,
-                                options.default_density, 0)
+                                cell_options.default_density, 0)
                 : -1;
             if (cell_index >= 0) {
                 // Public piece counters are transaction-local and may differ
@@ -843,7 +907,7 @@ void emit_decomposed_pieces(alea_system_t* sys,
             // diagnostics (and any further decomposition) still happen.
             for (const DecomposedSolidPiece* piece : pieces) {
                 const std::size_t idx = report_piece(*piece);
-                convert_solid(sys, piece->solid, idx, options, report, 0,
+                convert_solid(sys, piece->solid, idx, cell_options, report, 0,
                               nullptr, piece->source_solid_id);
             }
         }
@@ -896,10 +960,11 @@ bool emit_cad_boolean_body(alea_system_t* sys,
             ? negative.front() : alea_union_n(sys, negative.data(), negative.size());
         root = alea_difference(sys, outer, cavities);
     }
-    const int requested_material = body.material_id > 0
-        ? body.material_id : options.default_material_id;
-    const double requested_density = body.material_id > 0
-        ? body.density : options.default_density;
+    const auto* mapped = detail::mapped_source_material(model, body.source_solid_id);
+    const int requested_material = body.material_id > 0 ? body.material_id
+        : mapped ? mapped->mapped_material_id : options.default_material_id;
+    const double requested_density = body.material_id > 0 ? body.density
+        : mapped ? mapped->mapped_density : options.default_density;
     int material_index = alea_find_material_by_id(sys, requested_material);
     if (material_index < 0) {
         material_index = alea_add_material(sys, requested_material);
@@ -949,6 +1014,12 @@ ConversionResult convert_model(const CadModel& model,
     if (model.root.IsNull()) {
         return result;
     }
+    const double factor = model.length_unit_to_mm / kMillimetersPerCentimeter;
+    if (!std::isfinite(factor) || factor <= 0.0) {
+        add_diag(result.report, DiagnosticSeverity::error, "invalid_transport_scale",
+                 "Cannot express the CAD length unit in transport centimeters.");
+        return result;
+    }
 
     std::size_t solid_index = 0;
     for (TopExp_Explorer solid_exp(model.root, TopAbs_SOLID); solid_exp.More(); solid_exp.Next()) {
@@ -960,8 +1031,9 @@ ConversionResult convert_model(const CadModel& model,
             continue;
         }
         ++result.report.solids_seen;
+        const auto cell_options = source_cell_options(model, id, options);
         convert_solid(result.system.get(), TopoDS::Solid(solid_exp.Current()),
-                      solid_index, options, result.report, 0,
+                      solid_index, cell_options, result.report, 0,
                       &model.face_replacements, id);
     }
 
@@ -997,14 +1069,11 @@ ConversionResult convert_model(const CadModel& model,
         }
     }
 
-    std::string source_digest;
-    if (!model.source_path.empty()) {
-        const std::string raw = fnv1a128_file_hex(model.source_path);
-        if (!raw.empty()) source_digest = "fnv1a128:" + raw;
-    }
+    const std::string source_digest = model.source_digest.empty()
+        ? std::string{} : "fnv1a128:" + model.source_digest;
     result.handoff = make_alea_handoff_manifest(
         result.system.get(), result.report, source_digest,
-        alea_bridge_policy_digest(options));
+        alea_bridge_policy_digest(options), kMillimetersPerCentimeter);
     const AleaBridgeNegotiation negotiation = negotiate_alea_bridge(
         result.handoff.capabilities);
     std::string handoff_error;

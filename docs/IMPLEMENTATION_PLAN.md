@@ -16,6 +16,99 @@ The final conversion to Alea should be boring. It should receive already
 convertible pieces and emit Alea surfaces, nodes, cells, materials, and export
 files. If the geometry is not ready, conversion should refuse it.
 
+## Approved CAD-to-CSG follow-up
+
+The first milestone is an exact STEP-to-MCNP conversion of a rounded shaft
+shoulder. Deliver items 1 and 2 together so the regression exercises both
+the new cut and the geometry a transport code reads from disk. All six items
+use the existing libalea API and can proceed independently of the upstream
+request below.
+
+1. **MCNP deck readback.** In a csgify test, reopen the emitted deck through
+   libalea and compare material-cell membership with OCCT classification.
+   Probe both sides of curved faces beyond the boundary tolerance. Cover a
+   straight annulus and a mirrored cone in two length units. Verify the test
+   detects a surface-sense flip and a unit-scale error.
+2. **Axial cuts at circular seams.** Capture a full-revolution shoulder that
+   currently leaves a residual. Derive transverse planes from shared circular
+   edges between coaxial faces, deduplicate them, and use the existing
+   bounds-based crossing check before calling the splitter. Require disjoint
+   pieces covering the original solid, zero residual, and passing deck
+   readback. A straight cylinder's end rings should cause zero Boolean splits.
+3. **Edge diagnostics and repair preview.** Report the affected edge,
+   adjacent faces, measured tolerance, and validity status. Preview repair on
+   one solid and record validity, topology, and volume changes. On a known
+   defective-edge fixture, verify that accepted repair retains occurrence and
+   material identity and rejected repair preserves the source shape.
+4. **Hard per-solid timeout.** Isolate decomposition in a worker process.
+   Exercise an interrupted Boolean operation in a two-solid job. The
+   coordinator must discard partial changes, identify the timed-out solid as
+   unresolved, and complete processing of the other solid.
+5. **Cutters for trimmed curved faces.** After item 2, capture an axis-aligned
+   toroidal groove that still leaves a residual. Derive a cutter from its trim
+   geometry. Require exact coverage within the existing splitter budget and
+   record residual volume, splitter calls, and piece count before and after.
+6. **STEP label and color material mapping.** Define mapping precedence and
+   report which rule matched each occurrence. Verify that two instances of one
+   part can receive different materials, that decomposed cells inherit their
+   occurrence's assignment, and that ambiguous or unmatched inputs appear in
+   the report.
+
+Lost-particle diagnostics are deferred.
+
+### Using the csgify changes
+
+The revolution strategy proposes axial planes at shared circular edges,
+checks the exact CAD partition, and uses a cylinder-minus-torus expression
+when one trimmed groove reconstructs and certifies against the source solid.
+The MCNP readback test validates both strategies through fixed-point emission
+in millimeters and centimeters. The mirrored-cone case starts from an OCCT
+solid and checks both sides of the reflected surface in the emitted deck.
+
+Set `--max-target-elapsed-ms N` on `decompose-apply` to bound the Boolean
+work for each target in the fixed-point search. Timed-out targets appear as
+`decomposition_target_timeout` in the report, and the run continues with
+other eligible solids. STEP import and assembly-wide validation are outside
+this per-target limit.
+
+Use `inspect input.step --repair-solid solid:3 --repair-max-tolerance 0.001`
+to preview a repair. The tolerance uses the source CAD length unit. The report
+identifies affected edges and adjacent faces and records changes in validity,
+face count, volume, and edge tolerance. Use the same flags on conversion to
+apply the checked repair.
+
+Pass `--material-map materials.json` to `inspect`, `decompose-apply`, or the
+two-path conversion command. Supply a JSON array of rules with a unique
+`name`, a `label` or an sRGB `color`, a positive MCNP `material` number, and
+a nonzero MCNP `density`. Label rules match an exact occurrence path,
+occurrence name, or definition name, in that order, followed by color.
+Two matches at the same highest precedence are an error. An unmatched
+occurrence uses the conversion default and produces a warning. The map
+assigns cell material numbers and densities. Material compositions belong in
+the transport input.
+
+```json
+[
+  {"name":"vessel", "label":"Vessel wall", "material":7, "density":-7.85},
+  {"name":"shield", "color":"#A05040", "material":8, "density":-2.3}
+]
+```
+
+### Request for the libalea developer
+
+Could you simplify the material-cell Boolean expressions used by
+`compute_local_void` in `src/core/alea_void.c`? In a local void region, a
+cell's bounding box can overlap the region even when some branches of its
+expression have a constant truth value throughout it. Please use a proven
+regional classification to fold those branches, preserving any branch whose
+classification is uncertain. The simplified expression must be equivalent
+within the region where it is used, including for nested complements.
+
+For review, please provide a fixture with redundant terms and one with a
+surface crossing the region. Compare expression size, exported deck size, and
+ray-query time on a representative assembly. csgify can run the deck-readback
+tests against an upstream build when it is available.
+
 ## Goals
 
 - Convert STEP models through OCCT 8.

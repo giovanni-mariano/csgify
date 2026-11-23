@@ -127,6 +127,11 @@ all_report="$outdir/l_all.json"
 "$exe" shatter "$step" --out "$all_mcnp" --all --report "$all_report" >/dev/null 2>&1 \
     || fail "shatter --all returned non-zero"
 [[ -s "$all_mcnp" ]] || fail "shatter --all produced no deck"
+"$exe" check-geometry "$step" --deck "$all_mcnp" >/dev/null 2>&1 \
+    || fail "written L shape disagrees with CAD"
+if "$exe" check-geometry "$step" --deck "$wedge_mcnp" >/dev/null 2>&1; then
+    fail "readback accepted a different part"
+fi
 python3 - "$all_report" <<'PY' || exit 1
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -176,6 +181,30 @@ EOF
     || fail "json replay returned non-zero"
 diff "$mcnp" "$json_mcnp" >/dev/null 2>&1 \
     || fail "json replay deck differs from direct shatter deck"
+
+# The fragment and union policies survive both replay paths.
+union_log="$outdir/keep_union_decisions.json"
+union_deck="$outdir/keep_union.i"
+union_lua="$outdir/keep_union.lua"
+rm -f "$union_log"
+"$exe" shatter "$step" --out "$union_deck" --all --keep-union-cells --keep-fragments \
+    --log "$union_log" >/dev/null 2>&1 || fail "union-preserving shatter failed"
+"$exe" compact "$union_log" --out "$union_lua" >/dev/null 2>&1 \
+    || fail "union-preserving log did not compact"
+grep -q 'split_union_cells = false' "$union_lua" \
+    || fail "union policy was omitted from Lua recipe"
+grep -q 'coalesce_fragments = false' "$union_lua" \
+    || fail "fragment policy was omitted from Lua recipe"
+sed "s#$union_deck#$outdir/keep_union_lua.i#" "$union_lua" > "$outdir/keep_union_run.lua"
+"$exe" lua "$outdir/keep_union_run.lua" >/dev/null 2>&1 \
+    || fail "union-preserving Lua replay failed"
+cmp "$union_deck" "$outdir/keep_union_lua.i" \
+    || fail "union-preserving Lua deck differs"
+"$exe" replay "$outdir/keep_union.json" --out "$outdir/keep_union_replay.i" \
+    --report "$outdir/keep_union_report.json" >/dev/null 2>&1 \
+    || fail "union-preserving JSON replay failed"
+cmp "$union_deck" "$outdir/keep_union_replay.i" \
+    || fail "union-preserving JSON deck differs"
 
 # --- 4. shatter on a convex solid is a no-op ------------------------------
 box_report="$outdir/box_shatter.json"

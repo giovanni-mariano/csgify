@@ -63,6 +63,138 @@ evidence and deterministic policy results. Every pending item shows its
 evaluated and current document revisions. A revision mismatch is visibly
 **stale**, disables review, and requires asynchronous evidence regeneration.
 
+## Analyst manual
+
+The [analyst manual](manual/index.md) has illustrated, downloadable exercises
+for pipe filling, bolt removal and bore healing, and exact decomposition.
+Build the Zensical site locally with Python 3.11 or later.
+
+```sh
+python3 -m venv build/docs-venv
+build/docs-venv/bin/python -m pip install -r requirements-docs.txt
+build/docs-venv/bin/zensical build --strict
+build/docs-venv/bin/zensical serve
+```
+
+The static site is written to `build/manual`.
+
+## Add the contents of a pipe
+
+When STEP supplies only the wall of a straight cylindrical or tapered pipe,
+`fill-pipe` creates a separate solid from the inner surface and the two end
+planes. Select the wall's occurrence ID from `csgify inspect` and specify
+an unused MCNP material number and a positive fluid mass density in g/cm³.
+The default wall material and numbers assigned by `--material-map` are reserved.
+
+```sh
+csgify fill-pipe pipe.step --host solid:1 --material 7 --density-g-cm3 0.997 --out-step filled.step
+csgify fill-pipe pipe.step --host solid:1 --material 7 --density-g-cm3 0.997 --out filled.i
+```
+
+In the Qt geometry workspace, select the pipe wall in the tree or viewport and
+choose **Fill bore…**. Select an existing fluid or enter a new material number,
+phase and mass density. **Preview fill** shows the axial section, the two cap
+centres and the certified volume. **Apply fill** adds the fluid beneath the
+pipe in the assembly tree. **Undo** restores the preceding revision, including
+the material list.
+
+Both examples model a full liquid segment ending at the pipe ports. Use
+`--phase gas` for a gas. The STEP output contains the wall and fluid solids.
+The MCNP output assigns the contents to material 7 at mass density 0.997.
+Use `--material-map` for wall assignments and supply the material compositions
+in the transport deck. MCNP export warns when a material cell has zero density
+and identifies the cell and material number to correct before transport.
+For a connected circuit, Ctrl-click the straight or tapered pipe walls in the
+geometry tree or viewport and choose **Fill circuit…**. Enter the circuit ID
+you want in the material inventory. Select the two rows for each joint and
+choose **Connect pair**. Mark each remaining end as capped, open to the domain,
+or an external interface. Use the port centres and bore radii to identify
+joints.
+
+Choose a full fill or enter a partial liquid volume percentage under gravity
+along −Z. For a partial fill, choose an existing gas material to model the
+remaining space or explicitly leave it unassigned. **Preview fill** checks
+the connections and displays total, liquid and gas-space volumes. The preview
+shows the whole lumen, with green rings at joints and amber rings at outer
+ends. **Apply fill** creates the modeled phase bodies under the circuit ID.
+Undo removes the whole fill in one step.
+
+## Heal a bore into its host
+
+Use **Heal bore…** in the Qt inspection workspace after selecting one or two
+hosts. Pick one cylindrical bore wall per host and optionally select the
+hardware to remove. **Preview healing** shows the material volumes and CSG
+build counts. **Apply healing** replaces each host with its healed solid using
+its existing material and density. One undo restores the hosts and hardware.
+
+```sh
+csgify heal-bore joint.step --face face:1.7 --face face:2.7 \
+  --remove solid:3 --material-map materials.json --approx-volume 5% --approx-body-volume 100% \
+  --out healed.i --out-step healed.step --log healing.log
+```
+
+Use `inspect` to find the cylindrical face IDs. Omit the output paths for a
+preview, or omit `--remove` for an empty bore. Removing an entire bolt
+requires a 100% per-body allowance. Use `--approx-body-volume` to set that
+allowance independently of the document budget.
+
+The operation accepts a complete straight cylindrical bore with planar rims
+in each host. Preview checks the healed geometry for missing fill and for
+intersections with surrounding solids. Final MCNP export runs the production
+geometry checks. CSG build counts are available when the conversion succeeds
+for the entire model. The decision log supports replay on the original STEP.
+
+For a healed solid that still needs decomposition, use
+`csgify shatter healed.step --out healed.i --all --keep-union-cells`.
+This preserves a material cell whose region is a Boolean union of certified
+pieces. Use the same option on the original model for a comparable export.
+`decompose-apply`, `heal-bore`, and `view` also accept this option.
+
+Use `csgify check-geometry healed.step --deck healed.i` to compare the
+written cells with the edited STEP at 8,192 points per solid. This geometry
+check also works with placeholder material IDs before densities are available.
+It reports mismatches and the number of solids sampled internally. If merging
+fragments produces a mismatch, repeat shatter with `--keep-fragments` and
+`--keep-union-cells`, then check the new deck. Retaining the original
+partition can increase the number of written surfaces.
+
+## Review the material inventory
+
+Open **Material inventory…** in the geometry workspace to review the applied
+revision. Open a mapped assembly with `csgify view input.step --material-map materials.json`.
+**Load expected volumes…** compares it with an independent JSON
+reference. **Export CSV…** saves the displayed rows. The CLI uses the same
+measurements and reference format.
+
+```sh
+csgify inventory pipe.step --material-map materials.json --expected volumes.json > before.csv
+csgify fill-pipe pipe.step --host solid:1 --material 7 --density-g-cm3 0.997 \
+  --material-map materials.json --inventory --expected volumes.json > after.csv
+```
+
+For example, `volumes.json` can specify both a material total and a circuit
+identified by its contained-medium request ID. For a single bore the CLI and Qt use
+`medium:bore:` followed by the pipe’s component instance ID from `inspect`.
+
+```json
+[
+  {"material": 7, "expected_cm3": 4.5},
+  {"material": 7, "circuit": "medium:bore:inst:87c139dc44ef0cef4218fe9e279fa95d", "expected_cm3": 4.5}
+]
+```
+
+All volumes are in cm³. Difference is modeled minus expected. Material totals
+already include the circuit detail rows. An expected material or circuit
+absent from the model appears with zero modeled volume. Assignment sources
+show body counts, including document defaults, and a separate count flags
+zero-density material bodies. A blank expected value means no reference was
+supplied for that row.
+
+The inventory sums active CAD bodies. Overlapping bodies contribute to each
+owner's volume, so run the separate coverage checks before accepting the
+totals. The live session retains generated circuit identities. On reimport,
+STEP supplies geometry and labels; supply a material map for the new session.
+
 ## OCCT 8 setup
 
 The `/home/giovanni/OCCT-8_0_0` directory is the OCCT source tree. Build and

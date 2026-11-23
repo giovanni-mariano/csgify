@@ -78,7 +78,7 @@ csgify autonomy model.step --actions actions.json --mode auto \
   --out converted.i --out-step reviewed.step
 ```
 
-With `--project`, project schema 8 atomically reserves `request_id` against the
+With `--project`, the project database atomically reserves `request_id` against the
 submitted payload, source, authority policy, and preparation/conversion policy.
 The resulting schema-4 queue is published as an immutable project artifact and
 the request row transitions to `awaiting_decision`, `completed`, or `failed` in

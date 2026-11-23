@@ -52,6 +52,9 @@ struct FixedPointDecompositionPolicy {
     std::size_t max_stagnant_target_visits = 2;
     int max_target_depth = 16;
     std::uint64_t max_elapsed_ms = 0;
+    std::uint64_t max_target_elapsed_ms = 0;
+    // Path to the csgify executable used for isolated target Booleans.
+    std::string decomposition_worker_executable;
     bool allow_medium_certified_progress = true;
     bool allow_low_certified_progress = false;
     bool allow_bbox_fallback = false;

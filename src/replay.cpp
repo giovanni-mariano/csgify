@@ -210,6 +210,10 @@ ConversionOptions load_options_from_recipe(const RecipeFile& recipe) {
         if (const JsonValue* v = p.get("check_overlaps")) {
             options.check_overlaps = v->as_bool(options.check_overlaps);
         }
+        if (const JsonValue* v = p.get("split_union_cells"))
+            options.split_union_cells = v->as_bool(options.split_union_cells);
+        if (const JsonValue* v = p.get("coalesce_fragments"))
+            options.coalesce_fragments = v->as_bool(options.coalesce_fragments);
         if (const JsonValue* v = p.get("heal_shape"))
             options.heal_shape = v->as_bool(options.heal_shape);
         if (const JsonValue* v = p.get("unit_override"))
@@ -218,6 +222,12 @@ ConversionOptions load_options_from_recipe(const RecipeFile& recipe) {
             options.unit_scale_to_mm_override = v->as_number();
         if (const JsonValue* v = p.get("normalize_to_unit"))
             options.normalize_to_unit = v->as_string();
+        if (const JsonValue* v = p.get("material_map_path"))
+            options.material_map_path = v->as_string();
+        if (const JsonValue* v = p.get("repair_solid_id"))
+            options.repair_solid_id = v->as_string();
+        if (const JsonValue* v = p.get("repair_max_tolerance"))
+            options.repair_max_tolerance = v->as_number();
         if (const JsonValue* v = p.get("overlap_volume_threshold")) {
             options.overlap_volume_threshold = v->as_number(options.overlap_volume_threshold);
         }
@@ -960,7 +970,10 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
             || replay_options.unit_scale_to_mm_override
                 != expected_options->unit_scale_to_mm_override
             || replay_options.normalize_to_unit
-                != expected_options->normalize_to_unit)) {
+                != expected_options->normalize_to_unit
+            || replay_options.repair_solid_id != expected_options->repair_solid_id
+            || replay_options.repair_max_tolerance != expected_options->repair_max_tolerance
+            || replay_options.material_map_path != expected_options->material_map_path)) {
         replay_result.error =
             "project preparation differs from the recorded decision history";
         return replay_result;
@@ -1117,8 +1130,10 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
             // never allowed. allow_overlaps (applied at load) downgrades the
             // overlap diagnostic to a warning, so the gate passes by intent.
             analyze(session, doc, ReportIdMode::local);
+            const JsonValue* with_voids = op.params ? op.params->get("with_voids") : nullptr;
             CommandResult r = emit_document(session, doc, output_path,
-                                            ReportIdMode::local);
+                                            ReportIdMode::local, {},
+                                            with_voids && with_voids->as_bool());
             rec.outcome = r.ok ? Outcome::applied : Outcome::dispatch_failed;
             if (!r.ok) rec.error = "emit failed";
             rec.resolved_shape_id = doc;
@@ -1216,6 +1231,35 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
                 session, doc, material, ReportIdMode::local);
             rec.outcome = r.ok ? Outcome::applied : Outcome::dispatch_failed;
             if (!r.ok) { rec.error = "define_material failed"; exit_status = 1; }
+            rec.resolved_shape_id = doc;
+            records.push_back(std::move(rec));
+            continue;
+        }
+
+        if (op.op == "heal_bores") {
+            if (!replay_result.same_source) {
+                rec.outcome = Outcome::dispatch_failed;
+                rec.error = "Bore healing face selections require the original STEP source.";
+                exit_status = 1;
+                records.push_back(std::move(rec));
+                continue;
+            }
+            const auto param = [&](const char* key) {
+                const JsonValue* v = op.params ? op.params->get(key) : nullptr;
+                return v ? v->as_string() : std::string{};
+            };
+            BoreHealingRequest request{document_revision(session, doc), {param("bore_face")},
+                                       param("hardware_id")};
+            const auto second = param("second_bore_face");
+            if (!second.empty()) request.bore_face_ids.push_back(second);
+            const auto result = heal_bores(session, doc, request,
+                approximation_policy_from_params(op.params.get()), true);
+            rec.outcome = result.ok ? Outcome::applied : Outcome::dispatch_failed;
+            if (!result.ok) {
+                rec.error = result.diagnostics.empty() ? "Bore healing failed"
+                                                       : result.diagnostics.front().message;
+                exit_status = 1;
+            }
             rec.resolved_shape_id = doc;
             records.push_back(std::move(rec));
             continue;
@@ -1337,9 +1381,20 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
                     request.seed_points_or_faces.push_back(std::move(seed));
                 }
             }
+            std::optional<NewFluidMaterial> fluid;
+            if (op.params) {
+                const auto* phase = op.params->get("new_material_phase");
+                const auto* density = op.params->get("new_material_density_g_cm3");
+                if (phase || density) {
+                    fluid.emplace();
+                    if (phase && phase->as_string() == "liquid") fluid->phase = MaterialPhase::liquid;
+                    if (phase && phase->as_string() == "gas") fluid->phase = MaterialPhase::gas;
+                    if (density) fluid->density_g_cm3 = density->as_number();
+                }
+            }
             const CommandResult r = op.op == "apply_contained_medium"
                 ? apply_contained_medium(
-                    session, doc, request, approved, ReportIdMode::local)
+                    session, doc, request, approved, ReportIdMode::local, fluid)
                 : stage_contained_medium_request(
                     session, doc, request, ReportIdMode::local);
             rec.outcome = r.ok ? Outcome::applied : Outcome::dispatch_failed;

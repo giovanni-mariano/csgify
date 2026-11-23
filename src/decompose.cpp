@@ -1,6 +1,7 @@
 #include "decompose.hpp"
 
 #include "analytic_surface.hpp"
+#include "decomposition_worker.hpp"
 #include "engine_internal.hpp"
 
 #include <algorithm>
@@ -11,26 +12,39 @@
 #include <string>
 
 #include <BRepBndLib.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Tool.hxx>
 #include <BOPAlgo_Splitter.hxx>
 #include <Bnd_Box.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_List.hxx>
+#include <Standard_Failure.hxx>
 #include <TopAbs_ShapeEnum.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax3.hxx>
+#include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Elips.hxx>
+#include <gp_Lin.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Sphere.hxx>
 #include <gp_Vec.hxx>
 #include <gp_Torus.hxx>
+#include <gp_Trsf.hxx>
 
 namespace csgify::detail {
 namespace {
@@ -154,15 +168,21 @@ std::vector<TopoDS_Solid> run_splitter(const TopoDS_Solid& solid,
     splitter.SetTools(tools);
     splitter.SetNonDestructive(true);
     splitter.SetFuzzyValue(options.linear_tolerance);
-    splitter.Perform();
-    if (splitter.HasErrors()) {
+    TopoDS_Shape result;
+    if (DecompositionDeadline::enabled()) {
+        result = DecompositionDeadline::execute("split", solid, tools,
+                                                options.linear_tolerance);
+    } else {
+        splitter.Perform();
+        if (!splitter.HasErrors()) result = splitter.Shape();
+    }
+    if (result.IsNull()) {
         add_diag(report, DiagnosticSeverity::warning, failed_code,
                  "OCCT splitter failed while trying decomposition.",
                  solid_label(solid_index));
         return pieces;
     }
 
-    const TopoDS_Shape result = splitter.Shape();
     for (TopExp_Explorer exp(result, TopAbs_SOLID); exp.More(); exp.Next()) {
         pieces.push_back(TopoDS::Solid(exp.Current()));
     }
@@ -236,21 +256,23 @@ std::string surface_signature(const TopoDS_Face& face) {
     }
 }
 
-// For a *partial* cylinder/cone face (an arc that neither closes the full
-// circle nor is negligibly small), synthesize the bounding plane through the
-// two angular-extreme generators -- the "chord plane" containing the axis for
-// a cylinder, or the plane through the two extreme rulings and the apex for a
-// cone. This is the separating surface a swept arc needs when no planar CAD
-// face already bounds it (e.g. a fillet between two curved faces). The plane
-// is derived entirely from the face's own geometry, not invented. Appends a
-// bounded cutter to `tools` when one applies.
 void add_closure_planes_for_face(const TopoDS_Face& face,
                                  double half_size,
                                  NCollection_List<TopoDS_Shape>& tools) {
+    const auto plane = arc_chord_plane(face);
+    if (!plane) return;
+    const auto cutter = BRepBuilderAPI_MakeFace(*plane, -half_size, half_size,
+                                                 -half_size, half_size).Shape();
+    if (!cutter.IsNull()) tools.Append(cutter);
+}
+
+} // namespace
+
+std::optional<gp_Pln> arc_chord_plane(const TopoDS_Face& face) {
     BRepAdaptor_Surface surface(face, false);
     const GeomAbs_SurfaceType type = surface.GetType();
     if (type != GeomAbs_Cylinder && type != GeomAbs_Cone) {
-        return;
+        return std::nullopt;
     }
     double u_min = 0.0, u_max = 0.0, v_min = 0.0, v_max = 0.0;
     BRepTools::UVBounds(face, u_min, u_max, v_min, v_max);
@@ -258,13 +280,13 @@ void add_closure_planes_for_face(const TopoDS_Face& face,
     // Full revolutions are handled by the quadric cut; near-zero arcs are
     // degenerate. Only partial arcs need a closure plane.
     if (angular_span <= 0.05 || angular_span >= 2.0 * kPi - 0.05) {
-        return;
+        return std::nullopt;
     }
     const double v_mid = 0.5 * (v_min + v_max);
     const gp_Pnt p1 = surface.Value(u_min, v_mid);
     const gp_Pnt p2 = surface.Value(u_max, v_mid);
     if (p1.Distance(p2) < 1.0e-7) {
-        return;
+        return std::nullopt;
     }
 
     gp_Vec normal;
@@ -276,18 +298,10 @@ void add_closure_planes_for_face(const TopoDS_Face& face,
         normal = gp_Vec(p1, p2).Crossed(gp_Vec(p1, apex));
     }
     if (normal.Magnitude() < 1.0e-9) {
-        return;
+        return std::nullopt;
     }
-    const gp_Pln plane(p1, gp_Dir(normal));
-    const TopoDS_Shape cutter =
-        BRepBuilderAPI_MakeFace(plane, -half_size, half_size,
-                                -half_size, half_size).Shape();
-    if (!cutter.IsNull()) {
-        tools.Append(cutter);
-    }
+    return gp_Pln(p1, gp_Dir(normal));
 }
-
-} // namespace
 
 double solid_box_span(const TopoDS_Solid& solid) {
     Bnd_Box box;
@@ -302,6 +316,112 @@ double solid_box_span(const TopoDS_Solid& solid) {
     const double dy = ymax - ymin;
     const double dz = zmax - zmin;
     return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+bool plane_can_split_solid(const TopoDS_Solid& solid, const gp_Pln& plane,
+                           double tolerance) {
+    try {
+        gp_Trsf to_plane;
+        to_plane.SetTransformation(plane.Position());
+        const TopoDS_Shape local = solid.Moved(TopLoc_Location(to_plane));
+        Bnd_Box box;
+        BRepBndLib::AddOptimal(local, box, false, false);
+        if (box.IsVoid() || box.IsOpenZmin() || box.IsOpenZmax()) return true;
+        return box.CornerMin().Z() < -tolerance
+            && box.CornerMax().Z() > tolerance;
+    } catch (const Standard_Failure&) {
+        return true;
+    }
+}
+
+void append_circular_seam_planes(const TopoDS_Solid& solid, const gp_Ax1& axis,
+                                 const ConversionOptions& options,
+                                 std::vector<gp_Pln>& planes) {
+    const gp_Lin axis_line(axis);
+    const auto coaxial = [&](const gp_Ax1& other) {
+        return axis.Direction().IsParallel(other.Direction(), options.angular_tolerance)
+            && axis_line.Distance(other.Location()) <= options.linear_tolerance;
+    };
+    const auto compatible = [&](const TopoDS_Shape& shape) {
+        const BRepAdaptor_Surface face(TopoDS::Face(shape), false);
+        switch (face.GetType()) {
+        case GeomAbs_Cylinder: return coaxial(face.Cylinder().Axis());
+        case GeomAbs_Cone: return coaxial(face.Cone().Axis());
+        case GeomAbs_Torus: return coaxial(face.Torus().Axis());
+        case GeomAbs_Sphere:
+            return axis_line.Distance(face.Sphere().Location())
+                <= options.linear_tolerance;
+        default: return false;
+        }
+    };
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>,
+                               TopTools_ShapeMapHasher> edge_faces;
+    TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+    for (int i = 1; i <= edge_faces.Extent(); ++i) {
+        const auto& faces = edge_faces(i);
+        if (faces.Size() != 2 || faces.First().IsSame(faces.Last())) continue;
+        const TopoDS_Edge edge = TopoDS::Edge(edge_faces.FindKey(i));
+        if (BRep_Tool::Degenerated(edge) || !BRep_Tool::IsGeometric(edge)) continue;
+        const BRepAdaptor_Curve curve(edge);
+        if (curve.GetType() != GeomAbs_Circle) continue;
+        const gp_Ax1 seam = curve.Circle().Axis();
+        if (!coaxial(seam) || !compatible(faces.First()) || !compatible(faces.Last()))
+            continue;
+        const gp_Pln plane(seam.Location(), axis.Direction());
+        if (std::none_of(planes.begin(), planes.end(), [&](const gp_Pln& existing) {
+                return existing.Distance(seam.Location()) <= options.linear_tolerance;
+            }) && plane_can_split_solid(solid, plane, options.linear_tolerance)) {
+            planes.push_back(plane);
+        }
+    }
+}
+
+std::vector<gp_Pln> miter_joint_planes(const TopoDS_Solid& solid,
+                                      const ConversionOptions& options,
+                                      std::size_t limit) {
+    std::vector<gp_Pln> planes;
+    if (limit == 0) return planes;
+
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>,
+                               TopTools_ShapeMapHasher> edge_faces;
+    TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+    for (int i = 1; i <= edge_faces.Extent() && planes.size() < limit; ++i) {
+        const auto& faces = edge_faces(i);
+        if (faces.Size() != 2 || faces.First().IsSame(faces.Last())) continue;
+
+        const TopoDS_Edge edge = TopoDS::Edge(edge_faces.FindKey(i));
+        if (BRep_Tool::Degenerated(edge) || !BRep_Tool::IsGeometric(edge)) continue;
+        const BRepAdaptor_Curve curve(edge);
+        const auto curve_type = curve.GetType();
+        if (curve_type != GeomAbs_Circle && curve_type != GeomAbs_Ellipse) continue;
+
+        const BRepAdaptor_Surface first(TopoDS::Face(faces.First()), false);
+        const BRepAdaptor_Surface second(TopoDS::Face(faces.Last()), false);
+        if (first.GetType() != GeomAbs_Cylinder || second.GetType() != GeomAbs_Cylinder)
+            continue;
+
+        const gp_Cylinder a = first.Cylinder();
+        const gp_Cylinder b = second.Cylinder();
+        const double radius_tolerance = std::max(
+            options.linear_tolerance, 1.0e-6 * std::max(a.Radius(), b.Radius()));
+        if (std::abs(a.Radius() - b.Radius()) > radius_tolerance
+            || a.Axis().Direction().IsParallel(b.Axis().Direction(),
+                                               options.angular_tolerance)) {
+            continue;
+        }
+
+        const gp_Ax1 axis = curve_type == GeomAbs_Circle
+            ? curve.Circle().Axis() : curve.Ellipse().Axis();
+        const gp_Pln plane(axis.Location(), axis.Direction());
+        const bool duplicate = std::any_of(planes.begin(), planes.end(),
+            [&](const gp_Pln& other) {
+                return other.Axis().Direction().IsParallel(
+                           axis.Direction(), options.angular_tolerance)
+                    && other.Distance(axis.Location()) <= options.linear_tolerance;
+            });
+        if (!duplicate) planes.push_back(plane);
+    }
+    return planes;
 }
 
 std::vector<TopoDS_Solid> split_solid_by_planar_faces(const TopoDS_Solid& solid,

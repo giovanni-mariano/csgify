@@ -12,6 +12,16 @@
 
 namespace csgify {
 
+struct BoreHealingVisuals {
+    std::vector<std::pair<std::string, TopoDS_Shape>> fills;
+    std::string hardware_id;
+};
+
+BoreHealingResult preview_bore_healing(Session& session, const DocumentId& document_id,
+                                      const BoreHealingRequest& request,
+                                      const ApproximationPolicy& policy,
+                                      BoreHealingVisuals& visuals);
+
 enum class SolidViewStatus {
     exact_csg,            // ready for CSG emission — displayed green
     needs_decomposition,  // nonconvex, split required — displayed yellow
@@ -31,12 +41,13 @@ struct SolidViewEntry {
     SolidViewStatus status = SolidViewStatus::needs_decomposition;
     std::string  source_solid_id; // non-empty for decomposed pieces
     bool overlap_conflict = false; // participant in a certified overlap pair
+    std::string circuit_id;
 };
 
-// Collect all displayable solids and pieces from the first document in the
-// session. Removed solids are excluded. Status coloring uses the last
+// Collect displayable solids and pieces from the requested document in the
+// session (the first document by default). Removed solids are excluded. Status coloring uses the last
 // analysis report when available; defaults to needs_decomposition otherwise.
-std::vector<SolidViewEntry> collect_view_entries(const Session& session);
+std::vector<SolidViewEntry> collect_view_entries(const Session& session, const DocumentId& document_id = {});
 
 // A decomposition preview is generated against a shallow copy of the current
 // CadModel. OCCT shapes in the live session are never suppressed or changed.

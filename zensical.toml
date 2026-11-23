@@ -1,0 +1,24 @@
+[project]
+site_name = "csgify Analyst Manual"
+site_description = "Worked CAD-to-CSG geometry workflows for neutronics analysts."
+docs_dir = "manual"
+site_dir = "build/manual"
+nav = [
+  { "Start here" = "index.md" },
+  { "Worked examples" = [
+    { "Fill a pipe with water" = "examples/fill-pipe.md" },
+    { "Remove a bolt and heal its hosts" = "examples/heal-joint.md" },
+    { "Decompose a non-convex solid" = "examples/decompose.md" },
+  ] },
+]
+
+[project.theme]
+font = false
+features = ["content.code.copy", "navigation.sections", "navigation.top"]
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true

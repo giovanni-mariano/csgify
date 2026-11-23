@@ -18,6 +18,7 @@ const std::vector<OperationDescriptor>& operation_registry() {
         {"decompose_to_fixed_point", "decomposition", OperationTargetKind::document, true, false, 1, "--fixed-point", "", false, ReplacementOperation::bbox,
          AutonomyOperationKind::decompose_to_fixed_point,
          R"({})", true, true, true, "review_residual_or_run_bounded_shatter"},
+        {"heal_bores", "solid", OperationTargetKind::document, true, false, 1, "", "", false, ReplacementOperation::bbox},
         {"fill_hole", "solid", OperationTargetKind::document, true, false, 1, "", "", false, ReplacementOperation::bbox},
         {"remove_solid", "solid", OperationTargetKind::solid, true, false, 1, "", "", false, ReplacementOperation::bbox,
          AutonomyOperationKind::remove_solid,

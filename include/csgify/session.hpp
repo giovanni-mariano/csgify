@@ -30,6 +30,34 @@ struct ApproximationCommandResult {
     ApproximationBudgetCheck budget;
 };
 
+struct BoreHealingRequest {
+    std::size_t document_revision = 0;
+    std::vector<std::string> bore_face_ids;
+    std::string hardware_id;
+};
+
+struct BoreHealingChange {
+    std::string solid_id;
+    int material_id = 0;
+    double added_volume = 0.0;
+    double removed_volume = 0.0;
+};
+
+struct BoreHealingResult {
+    bool ok = false;
+    std::vector<BoreHealingChange> changes;
+    double clearance_volume = 0.0;
+    std::optional<AleaHandoffSummary> before;
+    std::optional<AleaHandoffSummary> after;
+    std::vector<Diagnostic> diagnostics;
+};
+
+// Apply repeats the trial on the supplied revision and commits all changes as
+// a single undoable edit. Face IDs refer to the cylindrical walls.
+BoreHealingResult heal_bores(Session& session, const DocumentId& document_id,
+                             const BoreHealingRequest& request,
+                             const ApproximationPolicy& policy, bool apply = false);
+
 struct AutoFitCommandResult {
     CommandResult command;
     AutoFitSummary summary;
@@ -244,11 +272,18 @@ CommandResult reuse_definition_conversion(
     const std::string& source_shape_id,
     ReportIdMode id_mode = ReportIdMode::scoped);
 
+// Define a previously unused material together with the generated region.
+struct NewFluidMaterial {
+    MaterialPhase phase = MaterialPhase::unknown;
+    double density_g_cm3 = 0.0;
+};
+
 MediumGenerationProposal propose_contained_medium(
     Session& session,
     const DocumentId& document_id,
     const MediumGenerationRequest& request,
-    ReportIdMode id_mode = ReportIdMode::scoped);
+    ReportIdMode id_mode = ReportIdMode::scoped,
+    std::optional<NewFluidMaterial> new_material = std::nullopt);
 
 // Persist a contained-medium intent without creating geometry. This is useful
 // for unresolved ports: analyze()/the Qt reviewer can keep presenting the
@@ -279,7 +314,8 @@ CommandResult apply_contained_medium(
     const DocumentId& document_id,
     const MediumGenerationRequest& request,
     bool user_approved,
-    ReportIdMode id_mode = ReportIdMode::scoped);
+    ReportIdMode id_mode = ReportIdMode::scoped,
+    std::optional<NewFluidMaterial> new_material = std::nullopt);
 
 CommandResult decompose_shell_difference(
     Session& session,
@@ -379,7 +415,8 @@ CommandResult emit_document(Session& session,
                             const DocumentId& document_id,
                             const std::string& output_path,
                             ReportIdMode id_mode = ReportIdMode::scoped,
-                            JobProgressCallback progress = {});
+                            JobProgressCallback progress = {},
+                            bool with_voids = false);
 
 // Write the as-simplified geometry as STEP. Original surviving solids,
 // decomposition pieces, primitives, and recursively materialized Boolean

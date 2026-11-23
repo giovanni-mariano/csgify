@@ -3,17 +3,22 @@
 // stays behind the Session object.
 
 #include "csgify/session.hpp"
+#include "csgify/alea_void_bridge.hpp"
 
 #include "approximation_internal.hpp"
 #include "cleanup_internal.hpp"
 #include "coalesce_internal.hpp"
 #include "decision_log.hpp"
 #include "decomposition_ledger.hpp"
+#include "decomposition_worker.hpp"
 #include "engine_internal.hpp"
 #include "engine_model.hpp"
 #include "hole_fill.hpp"
+#include "host_heal.hpp"
+#include "fnv.hpp"
 #include "local_partition.hpp"
 #include "local_overlap.hpp"
+#include "material_inventory.hpp"
 #include "occt_boolean.hpp"
 #include "session_impl.hpp"
 #include "session_view.hpp"
@@ -37,6 +42,7 @@
 #include <BRep_Builder.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <GProp_GProps.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp_Explorer.hxx>
@@ -580,7 +586,12 @@ void log_solid_op(Session& session,
     target.kind = "solid";
     target.shape_id = scoped_shape_id_value;
     if (const ShapeMetadata* m = metadata_for_local_solid_id(document, local_shape_id)) {
-        target.component_entry = m->component_entry;
+        // A multi-body part or a nested repeated component can share a CAD
+        // label. Keep these decisions keyed separately by solid in recipes.
+        const auto& solids = document->model.solid_metadata;
+        if (std::count_if(solids.begin(), solids.end(), [&](const ShapeMetadata& other) {
+                return other.component_entry == m->component_entry;
+            }) == 1) target.component_entry = m->component_entry;
         target.fingerprint = m->fingerprint;
     }
     session.log->record(target, op, params, ok ? "applied" : "failed");
@@ -777,7 +788,19 @@ DocumentId load_step(Session& session,
             "unit_scale_to_mm_override", options.unit_scale_to_mm_override));
         load_params.push_back(param_string(
             "normalize_to_unit", options.normalize_to_unit));
+        if (!options.material_map_path.empty())
+            load_params.push_back(param_string("material_map_path", options.material_map_path));
+        if (!options.repair_solid_id.empty()) {
+            load_params.push_back(param_string("repair_solid_id", options.repair_solid_id));
+            load_params.push_back(param_double("repair_max_tolerance", options.repair_max_tolerance));
+        }
         const ConversionOptions defaults;
+        if (options.split_union_cells != defaults.split_union_cells) {
+            load_params.push_back(param_bool("split_union_cells", options.split_union_cells));
+        }
+        if (!options.coalesce_fragments) {
+            load_params.push_back(param_bool("coalesce_fragments", false));
+        }
         if (options.allow_overlaps != defaults.allow_overlaps) {
             load_params.push_back(param_bool("allow_overlaps", options.allow_overlaps));
         }
@@ -954,6 +977,14 @@ CommandResult analyze(Session& session,
     return missing;
 }
 
+MaterialInventory measure_material_inventory(const Session& session, const DocumentId& document_id) {
+    for (const CadDocument& document : session.documents) {
+        if (document.id == document_id)
+            return measure_material_inventory(document.model, document.options);
+    }
+    throw std::runtime_error("document not found: " + document_id);
+}
+
 std::size_t document_revision(const Session& session,
                               const DocumentId& document_id) {
     for (const CadDocument& document : session.documents) {
@@ -1126,6 +1157,21 @@ int active_material_id(const CadModel& model,
                        const ConversionOptions& options) {
     if (const SyntheticBody* body = detail::find_synthetic_body(model, id))
         return body->material_id;
+    if (const auto* material = detail::mapped_source_material(model, id))
+        return material->mapped_material_id;
+    for (const auto& piece : model.decomposed_pieces) {
+        if (piece.id != id || !piece.active) continue;
+        if (const auto* material = detail::mapped_source_material(model, piece.source_solid_id))
+            return material->mapped_material_id;
+        break;
+    }
+    for (const auto& body : model.cad_boolean_bodies) {
+        if (body.id != id || !body.active) continue;
+        if (body.material_id > 0) return body.material_id;
+        if (const auto* material = detail::mapped_source_material(model, body.source_solid_id))
+            return material->mapped_material_id;
+        break;
+    }
     return options.default_material_id;
 }
 
@@ -2749,15 +2795,56 @@ CommandResult reuse_definition_conversion(
     return finish_document_mutation(session, *target.document, ok, id_mode);
 }
 
+namespace {
+
+MediumGenerationProposal prepare_medium(const CadModel& model,
+        const MediumGenerationRequest& request, const ConversionOptions& options,
+        const std::optional<NewFluidMaterial>& fluid, std::optional<CadModel>& trial) {
+    if (!fluid) return propose_straight_pipe_medium(model, request, options);
+    MediumGenerationProposal blocked;
+    blocked.request = request;
+    if ((fluid->phase != MaterialPhase::liquid && fluid->phase != MaterialPhase::gas)
+        || !std::isfinite(fluid->density_g_cm3) || fluid->density_g_cm3 <= 0.0) {
+        blocked.diagnostics.push_back(make_error("invalid_fluid_material",
+            "Choose a liquid or gas and enter a positive mass density.", request.material_id));
+        return blocked;
+    }
+    MaterialDefinition material;
+    material.id = request.material_id;
+    material.phase = fluid->phase;
+    material.density = -fluid->density_g_cm3;
+    const int number = transport_material_number(material);
+    if (number <= 0) {
+        blocked.diagnostics.push_back(make_error("medium_material_missing_transport_id",
+            "Enter a positive MCNP material number.", request.material_id));
+        return blocked;
+    }
+    for (const auto& existing : model.materials) {
+        if (transport_material_number(existing) == number) {
+            blocked.diagnostics.push_back(make_error("material_id_in_use",
+                "That material number is in use. Select an existing fluid or choose another number.",
+                request.material_id));
+            return blocked;
+        }
+    }
+    trial.emplace(model);
+    trial->materials.push_back(material);
+    return propose_straight_pipe_medium(*trial, request, options);
+}
+
+} // namespace
+
 MediumGenerationProposal propose_contained_medium(
     Session& session,
     const DocumentId& document_id,
     const MediumGenerationRequest& request,
-    ReportIdMode id_mode) {
+    ReportIdMode id_mode,
+    std::optional<NewFluidMaterial> new_material) {
     for (CadDocument& document : session.documents) {
         if (document.id != document_id) continue;
-        MediumGenerationProposal proposal = propose_straight_pipe_medium(
-            document.model, request, document.options);
+        std::optional<CadModel> trial;
+        MediumGenerationProposal proposal = prepare_medium(
+            document.model, request, document.options, new_material, trial);
         if (id_mode == ReportIdMode::scoped && !proposal.host_shape_id.empty()) {
             proposal.host_shape_id = scoped_shape_id(
                 document.id, proposal.host_shape_id);
@@ -2933,13 +3020,23 @@ CommandResult apply_contained_medium(
     const DocumentId& document_id,
     const MediumGenerationRequest& request,
     bool user_approved,
-    ReportIdMode id_mode) {
+    ReportIdMode id_mode,
+    std::optional<NewFluidMaterial> new_material) {
     for (CadDocument& document : session.documents) {
         if (document.id != document_id) continue;
-        const MediumGenerationProposal proposal = propose_straight_pipe_medium(
-            document.model, request, document.options);
+        std::optional<CadModel> trial;
+        const MediumGenerationProposal proposal = prepare_medium(
+            document.model, request, document.options, new_material, trial);
         const bool ok = proposal.ok && apply_straight_pipe_medium(
-            document.model, proposal, user_approved, document.options);
+            trial ? *trial : document.model, proposal, user_approved, document.options);
+        if (trial && proposal.ok) {
+            // The normal mutation guard also collects diagnostics from failed applies.
+            document.model = std::move(*trial);
+        }
+        if (!proposal.ok) {
+            document.model.diagnostics.insert(document.model.diagnostics.end(),
+                proposal.diagnostics.begin(), proposal.diagnostics.end());
+        }
         std::vector<DecisionParam> params = {
             param_string("request_id", request.id),
             param_string("material_id", request.material_id),
@@ -2960,6 +3057,10 @@ CommandResult apply_contained_medium(
             param_double("max_worker_count",
                          static_cast<double>(request.max_worker_count)),
         };
+        if (new_material) {
+            params.push_back(param_string("new_material_phase", material_phase_name(new_material->phase)));
+            params.push_back(param_double("new_material_density_g_cm3", new_material->density_g_cm3));
+        }
         for (std::size_t index = 0;
              index < request.host_component_ids.size(); ++index) {
             params.push_back(param_string(
@@ -3443,6 +3544,245 @@ HoleFillProposal propose_hole_fills(Session& session,
     return proposal;
 }
 
+static BoreHealingResult run_bore_healing(Session& session, const DocumentId& document_id,
+                                         const BoreHealingRequest& request,
+                                         const ApproximationPolicy& policy, bool apply,
+                                         BoreHealingVisuals* visuals) {
+    BoreHealingResult result;
+    const auto found = std::find_if(session.documents.begin(), session.documents.end(),
+        [&](const CadDocument& doc) { return doc.id == document_id; });
+    const auto reject = [&](const std::string& code, const std::string& message,
+                            const std::string& id = {}) {
+        result.diagnostics.push_back(make_error(code, message, id));
+        return result;
+    };
+    if (found == session.documents.end())
+        return reject("document_not_found", "Requested document ID was not found.");
+    auto& doc = *found;
+    if (request.document_revision != doc.revision)
+        return reject("bore_healing_stale", "Select the bore again on the current document revision.");
+    if (request.bore_face_ids.empty() || request.bore_face_ids.size() > 2)
+        return reject("bore_healing_selection", "Select one bore wall per host in one or two solids.");
+    if (!policy.enabled || policy.require_containment_preservation
+        || (!request.hardware_id.empty() && policy.require_topology_preservation))
+        return reject("bore_healing_policy", "Healing requires a volume budget and permission to add material. Hardware removal also requires permission to change topology.");
+
+    const std::string domain_id = localize_shape_id_for_document(doc, doc.options.mcnp_domain_id);
+    const auto protected_solid = [&](const std::string& id) {
+        if (id == domain_id || material_is_protected(policy, active_material_id(doc.model, id, doc.options)))
+            return true;
+        return std::any_of(policy.protected_target_ids.begin(), policy.protected_target_ids.end(),
+            [&](const std::string& target) {
+                std::size_t solid_index = 0, face_index = 0;
+                const auto local = localize_shape_id_for_document(doc, target);
+                return local == id || (detail::parse_face_id(local, &solid_index, &face_index)
+                    && detail::solid_id(solid_index) == id);
+            });
+    };
+    const auto owns_medium = [&](const std::string& id) {
+        const auto instance = std::find_if(doc.model.component_instances.begin(),
+            doc.model.component_instances.end(), [&](const ComponentInstance& c) {
+                return c.source_shape_id == id;
+            });
+        return instance != doc.model.component_instances.end()
+            && std::any_of(doc.model.derived_regions.begin(), doc.model.derived_regions.end(),
+                [&](const DerivedRegionRecord& region) {
+                    return std::find(region.host_components.begin(), region.host_components.end(),
+                                     instance->id) != region.host_components.end();
+                });
+    };
+    CadDocument trial;
+    trial.model = doc.model;
+    trial.options = doc.options;
+    trial.approximation_ledger = doc.approximation_ledger;
+    trial.approximation_ledger_initialized = doc.approximation_ledger_initialized;
+    ensure_approximation_ledger(trial);
+    const auto charge = [&](const std::string& id, ApproximationMetrics metrics) {
+        metrics.baseline_volume = source_baseline_volume(trial.approximation_ledger, id,
+                                                         metrics.before_volume);
+        metrics.changed_volume_fraction = metrics.changed_volume / metrics.baseline_volume;
+        ApproximationBudgetCheck check;
+        commit_approximation_metrics(trial.approximation_ledger, policy, id, metrics, &check);
+        return check;
+    };
+
+    try {
+        std::map<std::string, detail::HealedBore> hosts;
+        Handle(BRepTools_ReShape) replace = new BRepTools_ReShape;
+        replace->ModeConsiderLocation() = true;
+        const double tolerance = std::max(doc.options.linear_tolerance, 1e-7);
+        for (const auto& face : request.bore_face_ids) {
+            std::size_t index = 0, face_index = 0;
+            if (!detail::parse_face_id(localize_shape_id_for_document(doc, face), &index, &face_index))
+                return reject("bore_healing_face_required", "Select a cylindrical bore wall face.", face);
+            const std::string id = detail::solid_id(index);
+            const auto original = find_document_solid(doc, id);
+            if (!original.active || hosts.count(id) || protected_solid(id))
+                return reject("bore_healing_host_unavailable", "Select distinct, active, unprotected host solids.", id);
+            for (const auto& replacement : doc.model.face_replacements) {
+                std::size_t replacement_index = 0, replacement_face = 0;
+                if (detail::parse_face_id(replacement.face_id, &replacement_index, &replacement_face)
+                    && replacement_index == index)
+                    return reject("bore_healing_host_has_face_edits", "The host has existing face replacements.", id);
+            }
+            if (owns_medium(id))
+                return reject("bore_healing_generated_medium", "The host owns a generated medium region.", id);
+            auto healed = detail::heal_through_bore(original.solid, face_index, tolerance);
+            if (healed.host.IsNull())
+                return reject("bore_healing_geometry", "A complete cylindrical opening with two planar circular ends could not be healed and verified.", face);
+            if (!hosts.empty()
+                && !detail::same_bore_axis(hosts.begin()->second.cylinder, healed.cylinder, tolerance))
+                return reject("bore_healing_axis_mismatch", "The selected hosts must share a bore axis.", face);
+            auto metrics = detail::measure_shape_approximation(original.solid, healed.host,
+                original.volume, 1e-10);
+            if (policy.require_topology_preservation && !metrics.topology_preserved)
+                return reject("approximation_topology_changed", "Healing changes solid or shell count.", id);
+            const auto budget = charge(id, metrics);
+            if (!budget.ok) return reject(budget.code, budget.message, id);
+            result.changes.push_back({id, active_material_id(doc.model, id, doc.options),
+                                      metrics.added_volume, metrics.removed_volume});
+            result.clearance_volume += metrics.added_volume;
+            replace->Replace(original.solid, healed.host);
+            if (!detail::contains_id(trial.model.healed_solid_ids, id))
+                trial.model.healed_solid_ids.push_back(id);
+            hosts.emplace(id, std::move(healed));
+        }
+        const std::string hardware = localize_shape_id_for_document(doc, request.hardware_id);
+        if (!request.hardware_id.empty()) {
+            const auto original = find_document_solid(doc, hardware);
+            if (!original.active || hosts.count(hardware) || protected_solid(hardware) || owns_medium(hardware))
+                return reject("bore_healing_hardware_unavailable", "Select separate, active, unprotected hardware.", hardware);
+            double occupied = 0.0;
+            for (const auto& host : hosts)
+                occupied += detail::solid_intersection_volume(host.second.fill, original.solid);
+            if (!std::isfinite(occupied) || occupied <= 1e-10)
+                return reject("bore_healing_hardware_outside", "The hardware could not be verified to occupy the bore.", hardware);
+            ApproximationMetrics metrics;
+            metrics.before_volume = original.volume;
+            metrics.signed_volume_delta = -original.volume;
+            metrics.absolute_net_volume_delta = original.volume;
+            metrics.removed_volume = metrics.changed_volume = original.volume;
+            metrics.symmetric_difference_certified = finite_positive(original.volume);
+            const auto budget = charge(hardware, metrics);
+            if (!budget.ok) return reject(budget.code, budget.message, hardware);
+            result.changes.push_back({hardware, active_material_id(doc.model, hardware, doc.options),
+                                      0.0, original.volume});
+            result.clearance_volume = std::max(0.0, result.clearance_volume - occupied);
+            if (!remove_solid(trial.model, hardware))
+                return reject("bore_healing_remove_failed", "Hardware suppression failed.", hardware);
+        }
+
+        // Imported definition digests describe the original geometry. Prevent
+        // edited occurrences from contributing stale shared cache entries.
+        for (const auto& instance : trial.model.component_instances) {
+            if (!hosts.count(instance.source_shape_id)) continue;
+            for (auto& definition : trial.model.component_definitions)
+                if (definition.id == instance.definition_id) definition.geometry_digest_verified = false;
+        }
+        trial.model.root = replace->Apply(doc.model.root);
+        TopExp_Explorer original(doc.model.root, TopAbs_SOLID);
+        TopExp_Explorer updated(trial.model.root, TopAbs_SOLID);
+        for (std::size_t i = 1; original.More() && updated.More(); ++i, original.Next(), updated.Next()) {
+            const auto host = hosts.find(detail::solid_id(i));
+            if (!updated.Current().IsSame(host == hosts.end() ? original.Current() : host->second.host))
+                return reject("bore_healing_occurrence_changed", "The replacement could not preserve occurrence identity.");
+        }
+        if (original.More() || updated.More())
+            return reject("bore_healing_occurrence_changed", "The replacement could not preserve occurrence count.");
+
+        CadModel overlap_model = trial.model;
+        if (!domain_id.empty()) remove_solid(overlap_model, domain_id);
+        ConversionOptions strict = doc.options;
+        strict.check_overlaps = true;
+        strict.allow_overlaps = false;
+        strict.overlap_volume_threshold = 1e-10;
+        strict.overlap_volume_fraction = std::numeric_limits<double>::infinity();
+        for (const auto& [id, healed] : hosts) {
+            const auto overlap = detail::certify_local_neighbour_overlaps(overlap_model, id,
+                {healed.host}, {}, strict);
+            if (!overlap.safe)
+                return reject(overlap.failure_code, "Healed host " + id
+                    + " intersects or could not be checked against " + overlap.conflicting_body_id + ".",
+                    overlap.conflicting_body_id);
+            if (!domain_id.empty()) {
+                TopoDS_Shape domain;
+                if (!active_shape_for_id(doc.model, domain_id, &domain, nullptr))
+                    return reject("bore_healing_domain_unavailable", "The modeled domain could not be located.", domain_id);
+                const auto outside = detail::binary_boolean_shape<BRepAlgoAPI_Cut>("cut", healed.host, domain);
+                if (outside.IsNull() || !(measured_shape_volume(outside) <= strict.overlap_volume_threshold))
+                    return reject("bore_healing_outside_domain", "The healed host could not be certified inside the modeled domain.", id);
+            }
+        }
+
+        // Compare full-model CSG builds. These counts describe the conversion;
+        // the ordinary production export still checks the final deck geometry.
+        const auto count = [&](CadModel model) -> std::optional<AleaHandoffSummary> {
+            if (!domain_id.empty()) remove_solid(model, domain_id);
+            auto conversion = convert_model(model, doc.options);
+            if (!conversion.report.ok() || !conversion.system.get()) return std::nullopt;
+            return conversion.report.alea_handoff;
+        };
+        result.before = count(doc.model);
+        result.after = count(trial.model);
+        if (result.before && result.after && result.after->cell_count > result.before->cell_count)
+            return reject("bore_healing_more_cells", "The healed geometry would increase the MCNP cell count.");
+        if (apply) {
+            ensure_approximation_ledger(doc);
+            const auto checked_report = analyze_model(trial.model, trial.options);
+            doc.model = std::move(trial.model);
+            doc.approximation_ledger = std::move(trial.approximation_ledger);
+            const auto face_id = [&](std::size_t index) {
+                return index < request.bore_face_ids.size()
+                    ? localize_shape_id_for_document(doc, request.bore_face_ids[index]) : std::string{};
+            };
+            std::vector<DecisionParam> params = {
+                param_string("bore_face", face_id(0)),
+                param_string("second_bore_face", face_id(1)),
+                param_string("hardware_id", hardware),
+                param_double("approximation_global_limit", policy.max_global_changed_volume_fraction),
+                param_double("approximation_body_limit", policy.max_body_changed_volume_fraction),
+                param_double("approximation_action_limit", policy.max_action_changed_volume_fraction),
+                param_double("approximation_global_added_limit", policy.max_global_added_volume_fraction),
+                param_double("approximation_global_removed_limit", policy.max_global_removed_volume_fraction),
+                param_double("approximation_body_added_limit", policy.max_body_added_volume_fraction),
+                param_double("approximation_body_removed_limit", policy.max_body_removed_volume_fraction),
+                param_bool("require_containment_preservation", policy.require_containment_preservation),
+                param_bool("require_topology_preservation", policy.require_topology_preservation),
+            };
+            log_document_op(session, doc.id, "heal_bores", params, true);
+            const auto committed = finish_document_mutation(session, doc, true,
+                ReportIdMode::scoped, std::numeric_limits<std::size_t>::max(), &checked_report);
+            if (!committed.ok) {
+                result.diagnostics = committed.report.diagnostics;
+                return result;
+            }
+        }
+        if (visuals) {
+            for (const auto& [id, healed] : hosts)
+                visuals->fills.emplace_back(scoped_shape_id(doc.id, id), healed.fill);
+            visuals->hardware_id = scoped_shape_id(doc.id, hardware);
+        }
+        result.ok = true;
+        return result;
+    } catch (const Standard_Failure&) {
+        return reject("bore_healing_occt_failure", "OCCT could not certify the trial geometry.");
+    }
+}
+
+BoreHealingResult heal_bores(Session& session, const DocumentId& document_id,
+                             const BoreHealingRequest& request,
+                             const ApproximationPolicy& policy, bool apply) {
+    return run_bore_healing(session, document_id, request, policy, apply, nullptr);
+}
+
+BoreHealingResult preview_bore_healing(Session& session, const DocumentId& document_id,
+                                      const BoreHealingRequest& request,
+                                      const ApproximationPolicy& policy,
+                                      BoreHealingVisuals& visuals) {
+    visuals = {};
+    return run_bore_healing(session, document_id, request, policy, false, &visuals);
+}
+
 CommandResult fill_hole(Session& session,
                         const DocumentId& document_id,
                         const std::string& candidate_id,
@@ -3695,6 +4035,7 @@ CommandResult fill_hole(Session& session,
         if (SyntheticBody* body =
                 detail::find_synthetic_body_mut(document.model, synthetic_id)) {
             body->role = "hole_fill";
+            body->uses_default_material = true;
             body->host_solid_id = host_id;
             body->source_solid_id = source_id;
         }
@@ -4250,6 +4591,8 @@ FixedPointDecompositionResult decompose_to_fixed_point(
         || policy.max_splitter_calls == 0 || policy.max_active_pieces == 0
         || policy.max_residual_pieces == 0
         || policy.max_target_depth < 0
+        || (policy.max_target_elapsed_ms > 0
+            && policy.decomposition_worker_executable.empty())
         || !std::isfinite(policy.max_action_relative_volume_delta)
         || policy.max_action_relative_volume_delta < 0.0
         || !std::isfinite(policy.max_cumulative_relative_volume_delta)
@@ -4278,7 +4621,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
     // the single authoritative pass, which preserves their immediate
     // structural-recognition routing and avoids needless provisional state.
     coordinator_options.defer_curved_halfspace_certificates =
-        coordinator_solid_count >= 128;
+        coordinator_solid_count >= 128 || policy.max_target_elapsed_ms > 0;
     ConversionReport current_report;
     detail::DecompositionProgressLedger current_ledger;
     detail::OverlapPairCache current_overlap_cache;
@@ -4385,6 +4728,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
         bool shell_difference = false;
         bool pipe_annulus = false;
         bool certificate_deferred = false;
+        bool toroidal_revolution = false;
         int depth = 0;
     };
     struct DefinitionOccurrence {
@@ -4399,6 +4743,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
     for (const ComponentInstance& instance : working.component_instances) {
         const auto definition = definitions.find(instance.definition_id);
         if (!instance.active || instance.source_shape_id.empty()
+            || instance.source_shape_id == document->options.repair_solid_id
             || definition == definitions.end()
             || !definition->second->geometry_digest_verified
             || definition->second->geometry_digest.empty()) {
@@ -4415,6 +4760,11 @@ FixedPointDecompositionResult decompose_to_fixed_point(
     std::unordered_map<std::string, ConvertedDefinition> converted_definitions;
     std::unordered_map<std::string, int> target_depth;
     std::unordered_map<std::string, std::size_t> stagnant_target_visits;
+    struct TargetWork {
+        Clock::duration elapsed{};
+        bool timed_out = false;
+    };
+    std::map<std::string, TargetWork> target_work;
     for (const AnalyzedSolid& solid : current_report.solids)
         target_depth[solid.id] = 0;
     for (const AnalyzedDecomposedPiece& piece : current_report.decomposed_pieces)
@@ -4583,8 +4933,11 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 solid.topology.revolution.candidate
                     && solid.topology.revolution.full_revolution,
                 solid.topology.cavity_shell_count > 0,
-                solid.topology.pipe_annulus.candidate,
+                solid.topology.pipe_annulus.candidate
+                    || (solid.topology.revolution.full_revolution
+                        && solid.topology.revolution.conical_face_count > 0),
                 solid.convexity_certificate_deferred,
+                solid.topology.revolution.toroidal_face_count != 0,
                 target_depth[solid.id]});
         }
         for (const AnalyzedDecomposedPiece& piece : current_report.decomposed_pieces) {
@@ -4594,7 +4947,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                     || piece.needs_surface_replacement
                     || (piece.needs_user_decision
                         && !piece.needs_decomposition),
-                false, false, false, false, false, target_depth[piece.id]});
+                false, false, false, false, false, false, target_depth[piece.id]});
         }
         std::sort(targets.begin(), targets.end(),
                   [](const ResidualTarget& a, const ResidualTarget& b) {
@@ -4615,7 +4968,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 || elapsed_limit_hit()) {
                 break;
             }
-            if (target.unsupported) continue;
+            if (target.unsupported || target_work[target.id].timed_out) continue;
             if (policy.max_stagnant_target_visits > 0
                 && stagnant_target_visits[target.id]
                     >= policy.max_stagnant_target_visits) {
@@ -4634,6 +4987,11 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 cancellation_requested = true;
                 break;
             }
+            auto& work = target_work[target.id];
+            detail::DecompositionDeadline target_deadline(
+                policy.decomposition_worker_executable,
+                policy.max_target_elapsed_ms, work.elapsed, work.timed_out);
+            if (target_deadline.expired()) continue;
 
             // The initial large-assembly pass deliberately defers expensive
             // curved face/half-space Booleans. Resolve one selected target at
@@ -4647,6 +5005,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 const auto exact_start = Clock::now();
                 ConversionReport exact_report =
                     analyze_model(working, exact_options);
+                if (target_deadline.expired()) continue;
                 document->performance.local_analysis_ms +=
                     elapsed_ms(exact_start);
                 const auto exact_solid = std::find_if(
@@ -4734,6 +5093,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
             // its entire residual volume and cannot be beaten by splitting
             // that same numerical fragment. Avoid invoking OCCT proposal
             // generation on near-degenerate geometry.
+            if (target_deadline.expired()) continue;
             if (best.valid) {
                 chosen = std::move(best);
                 break;
@@ -4744,12 +5104,12 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                                   bool (*operation)(CadModel&, const std::string&,
                                                     const ConversionOptions&)) {
                 if (result.summary.splitter_calls >= policy.max_splitter_calls
-                    || elapsed_limit_hit()) return;
+                    || elapsed_limit_hit() || target_deadline.expired()) return;
                 AcceptedTrial trial;
                 const bool local_structural_adapter =
                     policy.use_incremental_trials
                     && (strategy == "prismatic"
-                        || strategy == "revolution");
+                        || (strategy == "revolution" && !target.toroidal_revolution));
                 TopoDS_Shape local_parent_shape;
                 if (local_structural_adapter) {
                     if (!active_shape_for_id(working, target.id,
@@ -4976,6 +5336,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 try_direct("prismatic", "decompose_prismatic",
                            decompose_solid_prismatic);
             }
+            if (target_deadline.expired()) continue;
             // A certified zero-residual structural recognition is the best
             // possible progress score. Do not spend memory and splitter
             // budget generating generic BSP or shatter alternatives.
@@ -5219,6 +5580,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                     best = std::move(trial);
                 }
             }
+            if (target_deadline.expired()) continue;
             if (best.valid) {
                 stagnant_target_visits.erase(target.id);
                 chosen = std::move(best);
@@ -5245,7 +5607,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
         if (!chosen.valid && !cancellation_requested
             && policy.run_shatter_fallback) {
             for (const ResidualTarget& target : targets) {
-                if (target.unsupported
+                if (target.unsupported || target_work[target.id].timed_out
                     || target.depth >= policy.max_target_depth) {
                     continue;
                 }
@@ -5259,6 +5621,11 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                     cancellation_requested = true;
                     break;
                 }
+                auto& work = target_work[target.id];
+                detail::DecompositionDeadline target_deadline(
+                    policy.decomposition_worker_executable,
+                    policy.max_target_elapsed_ms, work.elapsed, work.timed_out);
+                if (target_deadline.expired()) continue;
 
                 AcceptedTrial trial;
                 ++document->performance.whole_model_trial_copies;
@@ -5279,7 +5646,7 @@ FixedPointDecompositionResult decompose_to_fixed_point(
                 }
                 coalesce_decomposed_pieces(trial.model,
                                             document->options);
-                if (!validate_trial(&trial)) continue;
+                if (!validate_trial(&trial) || target_deadline.expired()) continue;
                 chosen = std::move(trial);
                 break;
             }
@@ -5551,6 +5918,14 @@ FixedPointDecompositionResult decompose_to_fixed_point(
     const bool commit = result.summary.mutated
         && (result.summary.exact || policy.commit_certified_partial_progress);
     if (commit) document->model = std::move(working);
+    for (const auto& [id, work] : target_work) {
+        if (!work.timed_out) continue;
+        Diagnostic timeout{DiagnosticSeverity::warning, "decomposition_target_timeout",
+            "The target exceeded its decomposition time limit and remains unresolved.",
+            id, id};
+        current_report.diagnostics.push_back(timeout);
+        if (commit) document->model.diagnostics.push_back(std::move(timeout));
+    }
 
     Diagnostic diagnostic;
     diagnostic.severity = result.summary.exact
@@ -5605,6 +5980,13 @@ FixedPointDecompositionResult decompose_to_fixed_point(
     } else if (result.summary.mutated) {
         result.command = finish_document_mutation(
             session, *document, false, id_mode, transaction_log_start);
+        for (const auto& timeout : current_report.diagnostics) {
+            if (timeout.code != "decomposition_target_timeout") continue;
+            auto diagnostic = timeout;
+            if (id_mode == ReportIdMode::scoped) scope_diagnostic(*document, diagnostic);
+            result.command.report.diagnostics.push_back(std::move(diagnostic));
+        }
+        session.last_report_value = result.command.report;
     } else {
         ConversionReport report = current_report;
         report.performance = document->performance;
@@ -5634,7 +6016,8 @@ CommandResult emit_document(Session& session,
                             const DocumentId& document_id,
                             const std::string& output_path,
                             ReportIdMode id_mode,
-                            JobProgressCallback progress) {
+                            JobProgressCallback progress,
+                            bool with_voids) {
     static std::atomic<std::uint64_t> next_emit_job{0};
     const auto run_start = Clock::now();
     const auto wall_tick = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -5671,9 +6054,10 @@ CommandResult emit_document(Session& session,
             return false;
         }
     };
-    const std::vector<DecisionParam> params = {
+    std::vector<DecisionParam> params = {
         param_string("output_path", output_path),
     };
+    if (with_voids) params.push_back(param_bool("with_voids", true));
     for (CadDocument& document : session.documents) {
         if (document.id != document_id) {
             continue;
@@ -5869,6 +6253,53 @@ CommandResult emit_document(Session& session,
         final_report.approximation_ledger = document.approximation_ledger;
         if (!conversion.report.ok())
             final_report.mcnp_geometry_safety.safe_to_emit = false;
+        int exterior_graveyard_cell_id = 0;
+        if (with_voids && final_report.ok()) {
+            if (!safety_options.mcnp_domain_id.empty()) {
+                final_report.diagnostics.push_back(make_error(
+                    "alea_void_domain_conflict",
+                    "In-memory void generation uses a rectangular modeled domain. "
+                    "The selected CAD domain requires explicit domain handling.",
+                    safety_options.mcnp_domain_id));
+            } else {
+                const AleaVoidDomain domain =
+                    default_alea_void_domain(final_report, 0.05);
+                AleaCoverageCertificate certificate;
+                std::string error;
+                const bool certified = generate_alea_domain_voids(
+                    conversion.system.get(), final_report, conversion.handoff,
+                    domain, AleaVoidPolicy{}, &certificate, &error)
+                    && validate_alea_coverage_certificate(certificate, &error)
+                    && certificate.status == AleaCoverageCertificateStatus::certified;
+                if (!certified) {
+                    if (error.empty()) {
+                        error = alea_coverage_status_name(certificate.status);
+                    }
+                    final_report.diagnostics.push_back(make_error(
+                        "alea_void_coverage_failed", error, document_id));
+                } else {
+                    detail::add_diag(final_report, DiagnosticSeverity::info,
+                                     "alea_void_coverage_certified",
+                                     "Modeled-domain voids and exterior graveyard verified. "
+                                         "Coverage certificate digest: " + certificate.certificate_digest,
+                                     domain.domain_id);
+                    if (!certificate.graveyard_cell_ids.empty()) {
+                        exterior_graveyard_cell_id = certificate.graveyard_cell_ids.back();
+                    }
+                }
+            }
+            if (!final_report.ok()) final_report.mcnp_geometry_safety.safe_to_emit = false;
+        }
+        for (const AleaCellRecord& cell : conversion.handoff.cells) {
+            if (cell.material_id > 0 && cell.density == 0.0) {
+                detail::add_diag(final_report, DiagnosticSeverity::warning,
+                    "material_density_missing",
+                    "MCNP cell " + std::to_string(cell.cell_id) + " uses material "
+                        + std::to_string(cell.material_id)
+                        + " with zero density. Assign a density before transport.",
+                    cell.source_entity_ids.empty() ? "" : cell.source_entity_ids.front());
+            }
+        }
         document.report = id_mode == ReportIdMode::scoped
             ? scoped_report(document, final_report)
             : final_report;
@@ -5884,7 +6315,8 @@ CommandResult emit_document(Session& session,
                 + std::to_string(static_cast<unsigned long long>(
                     std::chrono::steady_clock::now().time_since_epoch().count()));
             const int export_status = export_mcnp(conversion.system.get(),
-                                                  temporary_path);
+                                                  temporary_path,
+                                                  exterior_graveyard_cell_id);
             const bool installed = export_status == 0
                 && std::rename(temporary_path.c_str(), output_path.c_str()) == 0;
             if (!installed) {
@@ -5961,7 +6393,7 @@ CommandResult export_document_step(Session& session,
             return false;
         }
     };
-    const std::vector<DecisionParam> params = {
+    std::vector<DecisionParam> params = {
         param_string("output_path", output_path),
     };
     for (CadDocument& document : session.documents) {
@@ -6016,6 +6448,11 @@ CommandResult export_document_step(Session& session,
                 document_id);
             diagnostic.document_id = document.id;
             document.report.diagnostics.push_back(diagnostic);
+        }
+        if (ok && session.log) {
+            params.push_back(param_string("source_digest", document.model.source_digest));
+            params.push_back(param_string("export_digest", fnv1a128_file_hex(output_path)));
+            params.push_back(param_int("document_revision", document.revision));
         }
         log_document_op(session, document_id, "export_step", params, ok);
         ConversionReport local;
@@ -6102,10 +6539,14 @@ std::size_t document_count(const Session& session) {
     return session.documents.size();
 }
 
-std::vector<SolidViewEntry> collect_view_entries(const Session& session) {
+std::vector<SolidViewEntry> collect_view_entries(const Session& session, const DocumentId& document_id) {
     std::vector<SolidViewEntry> result;
     if (session.documents.empty()) return result;
-    const CadDocument& doc = session.documents.front();
+    const auto found = document_id.empty() ? session.documents.begin()
+        : std::find_if(session.documents.begin(), session.documents.end(),
+                       [&](const CadDocument& doc) { return doc.id == document_id; });
+    if (found == session.documents.end()) return result;
+    const CadDocument& doc = *found;
     const CadModel& model = doc.model;
     if (!model.loaded()) return result;
 
@@ -6186,10 +6627,25 @@ std::vector<SolidViewEntry> collect_view_entries(const Session& session) {
         SolidViewEntry entry;
         entry.shape_id = scoped_shape_id(doc.id, body.id);
         entry.label = body.label;
-        entry.name = "Contained medium";
+        entry.name = "Contained medium · material:" + std::to_string(body.material_id);
         entry.shape = shape;
         entry.status = SolidViewStatus::generated_medium;
         entry.source_solid_id = scoped_shape_id(doc.id, body.host_solid_id);
+        result.push_back(std::move(entry));
+    }
+
+    for (const CadBooleanBody& body : model.cad_boolean_bodies) {
+        if (!body.active || !body.emit_as_cell || body.materialized_solid.IsNull()
+            || (body.role != "contained_medium" && body.role != "contained_medium_complement")) continue;
+        SolidViewEntry entry;
+        entry.shape_id = scoped_shape_id(doc.id, body.id);
+        entry.shape = body.materialized_solid;
+        entry.status = SolidViewStatus::generated_medium;
+        entry.circuit_id = body.request_id;
+        entry.label = body.label;
+        entry.name = (body.role == "contained_medium_complement" ? "Gas space · material:"
+                                                                 : "Contained medium · material:")
+                     + std::to_string(body.material_id);
         result.push_back(std::move(entry));
     }
 

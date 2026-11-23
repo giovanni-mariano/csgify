@@ -37,6 +37,12 @@ struct ShapeMetadata {
     std::string hierarchy_path;
     std::string component_entry;
     ShapeFingerprint fingerprint;
+    std::string definition_name;
+    std::string step_color;
+    int mapped_material_id = 0;
+    double mapped_density = 0.0;
+    std::string assembly_node_id;
+    std::size_t definition_body_ordinal = 0;
 };
 
 enum class SyntheticBodyKind {
@@ -67,6 +73,8 @@ struct SyntheticBody {
     int material_id = 1;
     double density = 0.0;
     bool emit_as_cell = true;
+    std::string request_id;
+    bool uses_default_material = false;
 };
 
 struct DecomposedSolidPiece {
@@ -103,6 +111,7 @@ struct FaceReplacement {
 
 struct CadModel {
     std::string source_path;
+    std::string source_digest;  // STEP contents at import, even if the path is later reused
     TopoDS_Shape root;
     // STEP length unit captured at import. Empty `length_unit` means
     // the importer could not determine the unit; downstream code
@@ -116,6 +125,7 @@ struct CadModel {
     std::vector<DecomposedSolidPiece> decomposed_pieces;
     std::vector<CadBooleanBody> cad_boolean_bodies;
     std::vector<FaceReplacement> face_replacements;
+    std::vector<std::string> healed_solid_ids;
     std::vector<ShapeMetadata> solid_metadata;
     std::vector<AssemblyNode> assembly;
     StringTable strings;
@@ -155,8 +165,18 @@ struct ConversionResult {
     AleaHandoffManifest handoff;
 };
 
+// Raw occurrence inventory for dump-assembly. Geometry preparation and
+// replay fingerprints belong to the modeling load path.
+CadModel read_step_assembly_inventory(const std::string& step_path);
 CadModel load_step_model(const std::string& step_path,
                          const ConversionOptions& options = {});
+
+namespace detail {
+void prepare_imported_brep(TopoDS_Shape& root, const ConversionOptions& options,
+                           ConversionReport& report);
+const ShapeMetadata* mapped_source_material(const CadModel& model,
+                                            const std::string& source);
+}
 
 using AnalysisProgressCallback =
     std::function<bool(std::size_t completed, std::size_t total,
@@ -401,6 +421,7 @@ VolumeComparison compare_step_volumes(const std::string& original_path,
                                       double relative_tolerance,
                                       const ConversionOptions& options = {});
 
-int export_mcnp(alea_system_t* system, const std::string& output_path);
+int export_mcnp(alea_system_t* system, const std::string& output_path,
+                int exterior_graveyard_cell_id = 0);
 
 } // namespace csgify

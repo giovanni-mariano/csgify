@@ -108,20 +108,32 @@ end
 ----------------------------------------------------------------------
 do
     local s = csgify.session()
-    local doc = s:load_step(fixtures .. "/spline_face.step")
-    s:analyze_table(doc)  -- populate decision_requests
+    local doc = s:load_step(fixtures .. "/l_shape.step", {normalize_to_unit = "cm"})
+    local source = assert(s:analyze_table(doc))
 
     local pack_dir = outdir .. "/coverage_pack"
     os.execute("rm -rf '" .. pack_dir .. "'")
-    local result = s:write_decision_pack(doc, pack_dir)
-    if type(result) ~= "table" then fail("write_decision_pack returned " .. type(result)) end
-    -- spline_face.step has decision requests for unsupported_spline_face;
-    -- packets_written should be > 0 OR ok=true with 0 packets (depending
-    -- on which targets the pack writer chooses to emit). We just assert
-    -- the result is well-formed.
-    if type(result.ok) ~= "boolean" then fail("result.ok missing") end
-    if type(result.packets_written) ~= "number" then
-        fail("result.packets_written missing")
+    local result = s:write_decision_pack(doc, pack_dir, {
+        target_id = "decision:decomposition:solid:1",
+        include_step = true,
+    })
+    if not result.ok then fail("write_decision_pack failed: " .. result.error) end
+    if result.packets_written ~= 1 then fail("expected one decomposition packet") end
+
+    local step = pack_dir .. "/decision-decomposition-solid-1/target.step"
+    local isolated = assert(s:analyze_table(s:load_step(step)))
+    local function volume_in_mm3(report)
+        return report.total_volume * report.units.length_unit_to_mm ^ 3
+    end
+    if isolated.solids_seen ~= 1
+        or math.abs(volume_in_mm3(isolated) - volume_in_mm3(source)) > 1e-6 then
+        fail("isolated STEP changed physical volume after unit normalization")
+    end
+    local full_step = pack_dir .. "/normalized.step"
+    assert(s:export_step(doc, full_step))
+    local round_trip = assert(s:analyze_table(s:load_step(full_step)))
+    if math.abs(volume_in_mm3(round_trip) - volume_in_mm3(source)) > 1e-6 then
+        fail("full STEP export changed physical volume after unit normalization")
     end
 end
 

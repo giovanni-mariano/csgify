@@ -53,7 +53,7 @@ int main() {
     if (!system) return fail("could not create reference system");
     const csgify::AleaHandoffManifest handoff =
         csgify::make_alea_handoff_manifest(system.get(), report,
-                                           "fnv1a128:source",
+                                           "fnv1a128:0123456789abcdef0123456789abcdef",
                                            "fnv1a128:conversion-policy");
     csgify::AleaVoidDomain domain;
     domain.domain_id = "domain:test";
@@ -131,7 +131,7 @@ int main() {
     report.overlaps.push_back(overlap);
     const csgify::AleaHandoffManifest overlap_handoff =
         csgify::make_alea_handoff_manifest(overlapping.get(), report,
-                                           "fnv1a128:source",
+                                           "fnv1a128:0123456789abcdef0123456789abcdef",
                                            "fnv1a128:conversion-policy");
     csgify::AleaCoverageCertificate blocked;
     if (!csgify::generate_alea_domain_voids(
@@ -153,7 +153,7 @@ int main() {
     queue_policy.mode = csgify::AutonomyMode::automatic;
     const std::filesystem::path queue_path = artifact_root / "coverage-queue.json";
     csgify::AutonomyQueue queue = csgify::make_coverage_autonomy_queue(
-        blocked, "coverage.json", "final.step", queue_policy);
+        blocked, "coverage.json", {}, queue_policy);
     if (queue.items.size() != 1 || queue.human_review_count != 1
         || queue.auto_apply_count != 0
         || queue.items.front().proposal.op
@@ -188,6 +188,22 @@ int main() {
         return fail("replacement certificate did not verify queue resolution");
     }
 
+    report.overlaps.clear();
+    csgify::Diagnostic unknown;
+    unknown.code = "overlap_unknown";
+    report.diagnostics.push_back(unknown);
+    System uncertain = make_box_system();
+    if (!csgify::generate_alea_domain_voids(uncertain.get(), report, handoff, domain,
+            policy, &blocked, &error)
+        || blocked.status != csgify::AleaCoverageCertificateStatus::unresolved
+        || blocked.source_overlap_unknown_count != 1) {
+        return fail("unknown CAD intersection was lost during coverage certification");
+    }
+    csgify::reconcile_coverage_autonomy_queue(queue, blocked, "uncertain.json");
+    if (queue.items.size() < 2 || queue.items.front().executed
+        || !queue.items.front().requires_followup || queue.applied_count != 0) {
+        return fail("an inconclusive overlap check incorrectly retired the earlier finding");
+    }
     std::filesystem::remove_all(artifact_root);
     return EXIT_SUCCESS;
 }

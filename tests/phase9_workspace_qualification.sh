@@ -26,13 +26,14 @@ common=(--max-depth 4 --min-size 0.5 --workers 1 --scratch-bytes 65536
 # A valid certificate is still emitted on the expected safety failure.
 set +e
 "$bin" voids "$fixtures/overlapping_boxes.step" --out "$blocked" \
-  --out-mcnp "$out/blocked.i" "${common[@]}" \
+  --out-mcnp "$out/blocked.i" --project "$project" "${common[@]}" \
   >"$out/blocked.stdout" 2>"$out/blocked.stderr"
 blocked_status=$?
 set -e
 test "$blocked_status" -eq 1
 grep -q '"status": "blocked_overlap"' "$blocked"
-grep -q '"overlap_count": 1' "$blocked"
+test ! -e "$out/blocked.i"
+grep -q '"source_overlap_count": 1' "$blocked"
 
 set +e
 "$bin" coverage queue "$blocked" --source "$fixtures/overlapping_boxes.step" \
@@ -78,17 +79,77 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("SELECT COUNT(*) FROM agent_conversations").fetchone()[0] == 1
 PY
 
-# Model the corrective single-owner result with one component and reconcile
-# against evidence, not an acknowledgement flag.
-"$bin" voids "$fixtures/box.step" --out "$corrected" \
-  --out-mcnp "$out/corrected.i" "${common[@]}" \
-  >"$out/corrected.stdout" 2>"$out/corrected.stderr"
+# In this fixture the second box can be suppressed. Export the same document
+# after that decision, then certify the exported STEP in the original domain.
+repaired="$out/repaired.step"
+journal="$out/repair.jsonl"
+"$bin" simplify "$fixtures/overlapping_boxes.step" --remove-solid solid:2 \
+  --out "$out/repaired.i" --out-step "$repaired" --log "$journal"
+"$bin" voids "$repaired" --out "$corrected" --project "$project" \
+  --out-mcnp "$out/corrected.i" "${common[@]}"
 grep -q '"status": "certified"' "$corrected"
-"$bin" coverage queue "$corrected" --source "$fixtures/box.step" \
-  --resume "$queue" --out "$resolved" 2>"$out/reconcile.stderr"
-grep -q '"human_review": 0' "$resolved"
-grep -q '"executed":true' "$resolved"
-grep -q '"execution_ok":true' "$resolved"
+
+# Refusal also preserves an in-place queue. A valid certificate for another
+# STEP, project, bounding box or sampling policy cannot clear this blocker.
+cp "$queue" "$out/original-queue.json"
+refuse() {
+  local expected=$1
+  shift
+  local rc=0
+  "$bin" coverage queue "$@" --resume "$queue" --out "$queue" 2>"$out/refusal.log" || rc=$?
+  test "$rc" -eq 1
+  grep -Fq -- "$expected" "$out/refusal.log"
+  cmp "$queue" "$out/original-queue.json"
+}
+refuse 'require --repair-log' "$corrected"
+refuse 'does not match' "$blocked" --source "$repaired"
+"$bin" voids "$fixtures/box.step" --out "$out/unrelated.json" --project "$project" "${common[@]}"
+refuse 'no successful revised STEP export' "$out/unrelated.json" --repair-log "$journal"
+"$bin" voids "$repaired" --out "$out/other-project.json" --project "$out/other" "${common[@]}"
+refuse 'verification policy differs' "$out/other-project.json" --repair-log "$journal"
+"$bin" voids "$repaired" --out "$out/other-domain.json" --project "$project" "${common[@]}" \
+  --bounds '-1,-1,-1,21,20,20'
+refuse 'verification policy differs' "$out/other-domain.json" --repair-log "$journal"
+"$bin" voids "$repaired" --out "$out/other-policy.json" --project "$project" "${common[@]}" --samples 3
+refuse 'verification policy differs' "$out/other-policy.json" --repair-log "$journal"
+
+# A log from an unmodified document cannot establish a repair revision.
+python3 - "$journal" "$out/unrevised.jsonl" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as src, open(sys.argv[2], "w") as dst:
+    for record in map(json.loads, src):
+        if record.get("op") == "export_step":
+            record["params"]["document_revision"] = 0
+        print(json.dumps(record), file=dst)
+PYTHON
+refuse 'invalid coverage repair document_revision' "$corrected" --repair-log "$out/unrevised.jsonl"
+
+# The exported bytes can move after the repair.
+mv "$repaired" "$out/relocated.step"
+"$bin" coverage queue "$corrected" --repair-log "$journal" --source "$out/relocated.step" \
+  --resume "$queue" --out "$resolved"
+"$bin" coverage queue "$corrected" --resume "$resolved" --out "$out/repeated.json"
+cmp "$resolved" "$out/repeated.json"
+python3 - "$queue" "$resolved" "$journal" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    original = json.load(f)
+with open(sys.argv[2]) as f:
+    resolved = json.load(f)
+with open(sys.argv[3]) as f:
+    export, = (op for op in map(json.loads, f) if op.get("op") == "export_step")
+repair, = resolved["coverage_repairs"]
+item, = resolved["items"]
+assert resolved["summary"]["human_review"] == 0
+assert item["executed"] and item["execution_ok"]
+assert repair["previous_certificate"] == original["coverage_certificate_digest"]
+assert repair["replacement_certificate"] == item["review_rationale"] == resolved["coverage_certificate_digest"]
+assert repair["source_digest"] == original["source_digest"] == export["params"]["source_digest"]
+assert repair["export_digest"] == resolved["source_digest"] == export["params"]["export_digest"]
+assert repair["document_revision"] == export["params"]["document_revision"] > 0
+assert repair["export_sequence"] == export["seq"]
+assert repair["document_id"] == export["target"]["shape_id"]
+PYTHON
 
 # Qualify the LLM automatic path and its final reproducible recipe in the same
 # workspace scenario.

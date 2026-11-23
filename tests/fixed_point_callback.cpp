@@ -103,8 +103,9 @@ int main(int argc, char** argv) {
                 .local_overlap_containment_proofs == 0) {
             return fail("incremental BSP did not record its containment overlap proof");
         }
-        if (fallback.command.report.performance.parallel_plane_batches == 0) {
-            return fail("parallel face-plane batch was not evaluated first");
+        if (fallback.summary.splitter_calls != 1
+            || fallback.command.report.performance.parallel_plane_batches != 0) {
+            return fail("non-cutting planes consumed a splitter call");
         }
     }
 

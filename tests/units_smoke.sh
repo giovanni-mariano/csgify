@@ -125,5 +125,28 @@ assert "unit_normalized" in codes, codes
 PY
 [ "$?" -eq 0 ] || fail "decision log + normalize report validation failed"
 
+# STEP geometry in mm and cm must both produce MCNP coordinates in cm.
+"$exe" "$step" "$outdir/box_mm.i" >/dev/null 2>&1 \
+    || fail "millimeter STEP emission failed"
+"$exe" "$fixtures/box_cm.step" "$outdir/box_cm.i" >/dev/null 2>&1 \
+    || fail "centimeter STEP emission failed"
+python3 - "$outdir/box_mm.i" "$outdir/box_cm.i" <<'PY'
+import math, sys
+from pathlib import Path
+
+# The two STEP files describe the same physical box in different file units.
+for filename in sys.argv[1:]:
+    planes = {}
+    for line in Path(filename).read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0].isdigit() and fields[1] in {"PX", "PY", "PZ"}:
+            planes.setdefault(fields[1], []).append(float(fields[2]))
+    for axis, upper in (("PX", 1.0), ("PY", 0.5), ("PZ", 0.2)):
+        low, high = sorted(planes[axis])
+        assert math.isclose(low, 0.0, abs_tol=1e-12), planes
+        assert math.isclose(high, upper), planes
+PY
+[ "$?" -eq 0 ] || fail "MCNP geometry does not use physical centimeters"
+
 echo "units_smoke: OK"
 exit 0

@@ -484,14 +484,17 @@ csgify autonomy final.step \
   --review
 ```
 
-The queue retains the certificate path and digest. Selecting a coverage item
+The queue retains the certificate path, digest, and STEP identity. Selecting a coverage item
 opens that validated certificate in the coverage panel. Automatic mode cannot
-execute or dismiss these items. After corrective geometry work, reconcile the
-same queue against the replacement certificate:
+execute or dismiss these items. When repairing geometry, enable the decision
+log and export the repaired STEP from that session. Run `voids` on that export
+using the original project, explicit domain bounds, units, and verification
+settings. Supply the decision log when resuming the queue.
 
 ```sh
 csgify coverage queue replacement-coverage.json \
-  --resume coverage-queue.json --out coverage-queue.json
+  --resume coverage-queue.json --repair-log repair.jsonl \
+  --source repaired.step --out coverage-queue.json
 ```
 
 ## Unified project workspace
@@ -615,9 +618,10 @@ blocked-overlap certificate, the immutable coverage queue policy, evidence
 reconciliation, an autonomous certified geometry action, final STEP/MCNP
 outputs, and compact recipe generation.
 
-Only disappearance of the finding from a valid replacement certificate marks
-it `verified resolved`; rejecting the corrective suggestion cannot clear the
-blocking item. Source-overlap records retain both competing component IDs,
+A finding stays open until a matching replacement certifies coverage for the
+whole domain. For a changed STEP, the queue records the successful export's
+document, revision, sequence, source and output digests, and both certificate
+digests. Source-overlap records retain both competing component IDs,
 intersection volume, and smaller-component fraction so a human or LLM can make
 an explicit one-owner decision.
 
@@ -640,5 +644,12 @@ Continuing stages the corrected typed request in the session and decision log.
 The ordinary geometry-review window then shows the proposed fluid cylinder or
 frustum as a translucent cyan overlay and performs the final apply through the
 session API. Cancelling the editor leaves the previous request unchanged.
-Unsupported network decisions such as connected/open ports remain visibly
-selectable but blocking until the Phase 6 network generator is available.
+To author a circuit directly from the geometry workspace, Ctrl-select two
+or more recognized straight or tapered pipe walls and choose **Fill circuit…**.
+The boundary table uses each occurrence's own ports. **Connect pair** sets
+both ends of a joint. Reassigning one end clears the abandoned peer. The
+preview checks the centre, radius, opposing normals, and connectivity and
+reports liquid and gas-space volumes. Edits require another preview.
+The applied phase bodies appear under the named circuit in the geometry
+tree and material inventory. Face-seeded fittings use the contained-medium
+request API.

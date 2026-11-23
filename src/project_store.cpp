@@ -416,9 +416,13 @@ bool valid_spatial_bounds(const SpatialBounds& bounds) {
         && bounds.zmin <= bounds.zmax;
 }
 
-constexpr int kProjectSchemaVersion = 8;
+constexpr int kProjectSchemaVersion = 9;
 
 const char* kProjectSchema = R"sql(
+CREATE TABLE IF NOT EXISTS project_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO project_identity VALUES (1, lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS source_documents (
     source_id INTEGER PRIMARY KEY,
     source_path TEXT NOT NULL,
@@ -820,7 +824,7 @@ bool ProjectStore::open(std::string* error) {
                 error);
         }
         if (!migrated
-            || !execute_sql(database, "PRAGMA user_version=8;", error)
+            || !execute_sql(database, "PRAGMA user_version=9;", error)
             || !execute_sql(database, "COMMIT;", error)) {
             execute_sql(database, "ROLLBACK;", nullptr);
             sqlite3_close(database);
@@ -889,6 +893,19 @@ bool ProjectStore::open_read_only(std::string* error) {
 
 bool ProjectStore::is_open() const {
     return impl_ && impl_->database;
+}
+
+std::string ProjectStore::project_identity(std::string* error) const {
+    if (!is_open()) {
+        set_error(error, "project store is not open");
+        return {};
+    }
+    Statement row(impl_->database, "SELECT id FROM project_identity WHERE singleton=1;");
+    if (!row.valid() || sqlite3_step(row.get()) != SQLITE_ROW) {
+        set_error(error, "project identity is unavailable");
+        return {};
+    }
+    return column_text(row.get(), 0);
 }
 
 int ProjectStore::schema_version(std::string* error) const {

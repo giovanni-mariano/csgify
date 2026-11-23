@@ -50,6 +50,7 @@ struct ViewerReviewContext {
     MediumGenerationProposal medium_proposal;
     MediumGenerationRequest medium_request;
     bool has_medium = false;
+    std::optional<NewFluidMaterial> new_fluid_material;
     // When non-empty (kind == "removal_set"), the viewer shows every
     // alternative at once and lets the user Tab through them; A/X act on the
     // active one. `action` still names the command emitted on accept.

@@ -35,15 +35,13 @@ bool bbox_within(const Bnd_Box& child, const Bnd_Box& parent, double pad) {
         && cx1 <= px1 + pad && cy1 <= py1 + pad && cz1 <= pz1 + pad;
 }
 
-template <class Operation>
-bool build_boolean(Operation* operation,
-                   const TopoDS_Shape& argument,
+bool cut_volume(const TopoDS_Shape& argument,
                    const TopoDS_Shape& tool,
                    double* volume) {
     try {
-        build_binary_boolean(*operation, argument, tool);
-        if (!operation->IsDone() || operation->Shape().IsNull()) return false;
-        *volume = volume_of(operation->Shape());
+        const auto result = binary_boolean_shape<BRepAlgoAPI_Cut>("cut", argument, tool);
+        if (result.IsNull()) return false;
+        *volume = volume_of(result);
         return std::isfinite(*volume);
     } catch (...) {
         return false;
@@ -142,8 +140,7 @@ LocalPartitionCertificate certify_local_partition(
     builder.MakeCompound(child_compound);
     for (const TopoDS_Solid& child : children) builder.Add(child_compound, child);
     if (!consume_boolean()) return finish();
-    BRepAlgoAPI_Cut outside;
-    if (!build_boolean(&outside, child_compound, parent,
+    if (!cut_volume(child_compound, parent,
                        &result.outside_parent_volume)) {
         result.failure_code = "partition_containment_unknown";
         return finish();
@@ -155,8 +152,7 @@ LocalPartitionCertificate certify_local_partition(
     result.contained_in_parent = true;
 
     if (!consume_boolean()) return finish();
-    BRepAlgoAPI_Cut uncovered;
-    if (!build_boolean(&uncovered, parent, child_compound,
+    if (!cut_volume(parent, child_compound,
                        &result.uncovered_parent_volume)) {
         result.failure_code = "partition_coverage_unknown";
         return finish();

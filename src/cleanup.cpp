@@ -15,6 +15,7 @@
 #include "topology_analysis.hpp"
 #include "engine_internal.hpp"
 #include "fitted_candidates.hpp"
+#include "local_partition.hpp"
 #include "occt_boolean.hpp"
 #include "spline_fit.hpp"
 
@@ -29,13 +30,17 @@
 
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass3d.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
+#include <BRep_Tool.hxx>
+#include <gp_Lin.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
+#include <BRepPrimAPI_MakeTorus.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <GProp_GProps.hxx>
 #include <Standard_Failure.hxx>
@@ -54,6 +59,7 @@
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 #include <gp_Trsf.hxx>
 
 namespace csgify {
@@ -483,6 +489,7 @@ bool materialize_fully_replaced_primitive(CadModel& model,
                              options.default_density,
                              next_synthetic_id(model)
                                  + "/spline_fit_sphere_from_" + solid_id_str);
+        model.synthetic_bodies.back().uses_default_material = true;
         model.diagnostics.push_back({
             DiagnosticSeverity::info,
             "spline_solid_materialized",
@@ -511,6 +518,7 @@ bool materialize_fully_replaced_primitive(CadModel& model,
                                options.default_density,
                                next_synthetic_id(model)
                                    + "/spline_fit_cylinder_from_" + solid_id_str);
+        model.synthetic_bodies.back().uses_default_material = true;
         model.diagnostics.push_back({
             DiagnosticSeverity::info,
             "spline_solid_materialized",
@@ -545,6 +553,7 @@ bool materialize_fully_replaced_primitive(CadModel& model,
                            options.default_density,
                            next_synthetic_id(model)
                                + "/spline_fit_cone_from_" + solid_id_str);
+        model.synthetic_bodies.back().uses_default_material = true;
         model.diagnostics.push_back({
             DiagnosticSeverity::info,
             "spline_solid_materialized",
@@ -1121,6 +1130,195 @@ bool decompose_solid_prismatic(CadModel& model,
     return true;
 }
 
+namespace {
+
+bool decompose_toroidal_groove(CadModel& model, const DecompositionTarget& target,
+                               const std::string& id, const gp_Ax1& axis,
+                               const std::vector<gp_Pln>& axial_caps,
+                               const ConversionOptions& options) {
+    if (target.is_piece || axial_caps.size() != 2) return false;
+    double radius = 0.0;
+    std::vector<gp_Torus> grooves;
+    for (TopExp_Explorer it(target.solid, TopAbs_FACE); it.More(); it.Next()) {
+        const BRepAdaptor_Surface face(TopoDS::Face(it.Current()), true);
+        if (face.GetType() == GeomAbs_Cylinder) {
+            const double candidate = face.Cylinder().Radius();
+            if (radius > 0.0 && std::abs(radius - candidate) > options.linear_tolerance)
+                return false;
+            radius = candidate;
+        } else if (face.GetType() == GeomAbs_Torus) {
+            const auto torus = face.Torus();
+            if (face.LastVParameter() - face.FirstVParameter() >= 2 * std::acos(-1.0)
+                - options.angular_tolerance) return false;
+            if (!direction_is_axis_aligned(torus.Axis().Direction())) return false;
+            grooves.push_back(torus);
+        } else if (face.GetType() != GeomAbs_Plane) {
+            return false;
+        }
+    }
+    if (radius <= 0.0 || grooves.size() != 1) return false;
+    const auto offset = [&](const gp_Pln& plane) {
+        return gp_Vec(axis.Location(), plane.Location()).Dot(gp_Vec(axis.Direction()));
+    };
+    const double first = offset(axial_caps[0]);
+    const double second = offset(axial_caps[1]);
+    const auto [low, high] = std::minmax(first, second);
+    const auto& torus = grooves.front();
+    const double middle = gp_Vec(axis.Location(), torus.Location()).Dot(gp_Vec(axis.Direction()));
+    if (torus.MinorRadius() >= torus.MajorRadius()
+        || torus.MajorRadius() < radius - options.linear_tolerance
+        || torus.MajorRadius() - torus.MinorRadius() >= radius - options.linear_tolerance
+        || middle - torus.MinorRadius() <= low + options.linear_tolerance
+        || middle + torus.MinorRadius() >= high - options.linear_tolerance) return false;
+    const auto base = axis.Location().Translated(gp_Vec(axis.Direction()) * low);
+    const auto outer = BRepPrimAPI_MakeCylinder(
+        gp_Ax2(base, axis.Direction()), radius, high - low).Solid();
+    const auto groove = BRepPrimAPI_MakeTorus(
+        torus.Position().Ax2(), torus.MajorRadius(), torus.MinorRadius()).Solid();
+    const auto result = binary_boolean_shape<BRepAlgoAPI_Cut>("cut", outer, groove);
+    if (result.IsNull()) return false;
+    TopExp_Explorer solids(result, TopAbs_SOLID);
+    if (!solids.More()) return false;
+    const auto reconstructed = TopoDS::Solid(solids.Current());
+    solids.Next();
+    if (solids.More()) return false;
+    const auto partition = certify_local_partition(target.solid, {reconstructed}, options);
+    if (!partition.exact) return false;
+
+    CadBooleanBody body;
+    body.id = "cad_boolean:" + std::to_string(model.cad_boolean_bodies.size() + 1);
+    body.label = body.id + "/toroidal_groove_from_" + id;
+    body.source_solid_id = id;
+    body.materialized_solid = target.solid;
+    body.positive_cells.push_back(outer);
+    body.negative_cells.push_back(groove);
+    remove_solid(model, id);
+    model.cad_boolean_bodies.push_back(std::move(body));
+    model.diagnostics.push_back({DiagnosticSeverity::info, "toroidal_groove_difference",
+        "Certified a cylindrical body minus the torus recovered from its trimmed face "
+        "using one reconstruction cut and two partition checks.", id});
+    return true;
+}
+
+// A tube with stepped or tapered walls has one inner and one outer
+// radius per axial interval. Revolve those straight profile segments,
+// then compare the disjoint annuli with the original trimmed CAD solid.
+bool decompose_profiled_tube(CadModel& model, const DecompositionTarget& target,
+                            const std::string& id, const RevolutionTopology& revolution,
+                            const ConversionOptions& options) {
+    if (target.is_piece || !revolution.full_revolution || !revolution.candidate
+        || revolution.conical_face_count == 0 || revolution.toroidal_face_count
+        || revolution.spherical_face_count) return false;
+    const auto& o = revolution.axis_origin;
+    const auto& d = revolution.axis_direction;
+    const gp_Ax1 axis(gp_Pnt(o.x, o.y, o.z), gp_Dir(d.x, d.y, d.z));
+    const gp_Lin line(axis);
+    const double tol = std::max(options.linear_tolerance, 1e-9);
+    struct Wall {
+        double z0, z1, r0, r1;
+        double radius(double z) const { return r0 + (r1 - r0) * ((z - z0) / (z1 - z0)); }
+    };
+    std::vector<Wall> walls;
+    std::vector<double> levels;
+    for (TopExp_Explorer it(target.solid, TopAbs_FACE); it.More(); it.Next()) {
+        const auto face = TopoDS::Face(it.Current());
+        BRepAdaptor_Surface support(face);
+        if (support.GetType() == GeomAbs_Plane) {
+            if (!support.Plane().Axis().Direction().IsParallel(axis.Direction(), options.angular_tolerance))
+                return false;
+            continue;
+        }
+        if (support.GetType() != GeomAbs_Cylinder && support.GetType() != GeomAbs_Cone)
+            return false;
+        Wall wall{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), 0, 0};
+        for (TopExp_Explorer v(face, TopAbs_VERTEX); v.More(); v.Next()) {
+            const gp_Pnt point = BRep_Tool::Pnt(TopoDS::Vertex(v.Current()));
+            const double z = gp_Vec(axis.Location(), point).Dot(gp_Vec(axis.Direction()));
+            const double r = line.Distance(point);
+            if (z < wall.z0) { wall.z0 = z; wall.r0 = r; }
+            if (z > wall.z1) { wall.z1 = z; wall.r1 = r; }
+        }
+        if (!(wall.z1 - wall.z0 > tol)) return false;
+        levels.push_back(wall.z0);
+        levels.push_back(wall.z1);
+        walls.push_back(wall);
+    }
+    std::sort(levels.begin(), levels.end());
+    std::vector<double> stations;
+    for (double z : levels)
+        if (stations.empty() || z - stations.back() > tol) stations.push_back(z);
+    if (stations.size() < 2 || stations.size() - 1 > options.prismatic_max_pieces
+        || stations.size() - 1 > options.prismatic_max_splitter_calls) return false;
+
+    CadBooleanBody body;
+    std::vector<TopoDS_Solid> annuli;
+    for (std::size_t i = 1; i < stations.size(); ++i) {
+        const double low = stations[i - 1], high = stations[i];
+        const double mid = (low + high) / 2;
+        std::vector<std::pair<double, double>> radii;
+        for (const Wall& wall : walls) {
+            if (mid <= wall.z0 || mid >= wall.z1) continue;
+            const std::pair<double, double> ends{wall.radius(low), wall.radius(high)};
+            if (std::none_of(radii.begin(), radii.end(), [&](const auto& other) {
+                    return std::abs(other.first - ends.first) <= tol
+                        && std::abs(other.second - ends.second) <= tol;
+                })) radii.push_back(ends);
+        }
+        if (radii.size() != 2) return false;
+        std::sort(radii.begin(), radii.end());
+        const auto& inner = radii.front();
+        const auto& outer = radii.back();
+        if (std::min(inner.first, inner.second) <= tol || outer.first - inner.first <= tol
+            || outer.second - inner.second <= tol) return false;
+        const gp_Ax2 base(axis.Location().Translated(gp_Vec(axis.Direction()) * low), axis.Direction());
+        const auto primitive = [&](const std::pair<double, double>& r) -> TopoDS_Solid {
+            if (std::abs(r.first - r.second) <= tol)
+                return BRepPrimAPI_MakeCylinder(base, r.first, high - low).Solid();
+            return BRepPrimAPI_MakeCone(base, r.first, r.second, high - low).Solid();
+        };
+        body.positive_cells.push_back(primitive(outer));
+        body.negative_cells.push_back(primitive(inner));
+        const auto cut = binary_boolean_shape<BRepAlgoAPI_Cut>(
+            "cut", body.positive_cells.back(), body.negative_cells.back());
+        if (cut.IsNull()) return false;
+        TopExp_Explorer solids(cut, TopAbs_SOLID);
+        if (!solids.More()) return false;
+        annuli.push_back(TopoDS::Solid(solids.Current()));
+        solids.Next();
+        if (solids.More()) return false;
+    }
+    // Join the touching annuli before taking the two Boolean differences.
+    // A compound with coincident end faces is an unreliable cut operand.
+    TopoDS_Shape tube = annuli.front();
+    for (std::size_t i = 1; i < annuli.size(); ++i) {
+        tube = binary_boolean_shape<BRepAlgoAPI_Fuse>("fuse", tube, annuli[i]);
+        if (tube.IsNull()) return false;
+    }
+    TopExp_Explorer joined(tube, TopAbs_SOLID);
+    if (!joined.More()) return false;
+    const auto reconstructed = TopoDS::Solid(joined.Current());
+    joined.Next();
+    if (joined.More()) return false;
+    const auto certificate = certify_local_partition(target.solid, {reconstructed}, options);
+    if (!certificate.exact) {
+        model.diagnostics.push_back({DiagnosticSeverity::warning, "profiled_tube_uncertified",
+            "Axial tube reconstruction failed its partition check: " + certificate.failure_code, id});
+        return false;
+    }
+    body.id = "cad_boolean:" + std::to_string(model.cad_boolean_bodies.size() + 1);
+    body.label = body.id + "/profiled_tube_from_" + id;
+    body.source_solid_id = id;
+    body.materialized_solid = target.solid;
+    remove_solid(model, id);
+    model.cad_boolean_bodies.push_back(std::move(body));
+    model.diagnostics.push_back({DiagnosticSeverity::info, "profiled_tube_difference",
+        "Certified " + std::to_string(annuli.size())
+        + " axial annuli for a single profiled tube cell.", id});
+    return true;
+}
+
+} // namespace
+
 bool decompose_solid_revolution(CadModel& model,
                                 const std::string& solid_id_str,
                                 const ConversionOptions& options) {
@@ -1157,20 +1355,24 @@ bool decompose_solid_revolution(CadModel& model,
             axial_planes.push_back(plane);
         }
     }
-    auto straddles = [&](const TopoDS_Solid& solid, const gp_Pln& plane) {
-        const gp_Dir normal = plane.Axis().Direction();
-        const gp_Pnt origin = plane.Location();
-        double low = std::numeric_limits<double>::infinity();
-        double high = -std::numeric_limits<double>::infinity();
-        for (TopExp_Explorer it(solid, TopAbs_VERTEX); it.More(); it.Next()) {
-            const gp_Pnt point = BRep_Tool::Pnt(TopoDS::Vertex(it.Current()));
-            const double value = gp_Vec(origin, point).Dot(gp_Vec(normal));
-            low = std::min(low, value);
-            high = std::max(high, value);
+    const auto& origin = topology.revolution.axis_origin;
+    const gp_Ax1 revolution_axis(gp_Pnt(origin.x, origin.y, origin.z), axis);
+    if (topology.revolution.toroidal_face_count != 0
+        && options.prismatic_max_splitter_calls > 0
+        && options.prismatic_max_pieces > 0
+        && decompose_toroidal_groove(model, target, solid_id_str, revolution_axis,
+                                    axial_planes, options)) {
+        return true;
+    }
+    if (!target.is_piece && topology.revolution.conical_face_count > 0) {
+        try {
+            if (decompose_profiled_tube(model, target, solid_id_str, topology.revolution, options))
+                return true;
+        } catch (const Standard_Failure&) {
+            // The axial splitter below can still handle a failed reconstruction.
         }
-        return low < -options.linear_tolerance
-            && high > options.linear_tolerance;
-    };
+    }
+    append_circular_seam_planes(target.solid, revolution_axis, options, axial_planes);
 
     std::vector<TopoDS_Solid> pieces{target.solid};
     std::size_t splitter_calls = 0;
@@ -1179,7 +1381,7 @@ bool decompose_solid_revolution(CadModel& model,
     for (const gp_Pln& plane : axial_planes) {
         std::vector<TopoDS_Solid> next;
         for (const TopoDS_Solid& piece : pieces) {
-            if (!straddles(piece, plane)) {
+            if (!plane_can_split_solid(piece, plane, options.linear_tolerance)) {
                 next.push_back(piece);
                 continue;
             }
@@ -1209,6 +1411,13 @@ bool decompose_solid_revolution(CadModel& model,
             "revolution_no_progress",
             "No internal axial meridian-event plane split the solid.",
             solid_id_str});
+        return false;
+    }
+
+    const auto partition = certify_local_partition(target.solid, pieces, options);
+    if (!partition.exact) {
+        model.diagnostics.push_back({DiagnosticSeverity::warning,
+            "revolution_partition_uncertified", partition.failure_code, solid_id_str});
         return false;
     }
 
@@ -1509,6 +1718,12 @@ bool decompose_solid_pipe_annulus(CadModel& model,
         analyze_solid_topology(target.solid, volume, options);
     const PipeAnnulusTopology& pipe = topology.pipe_annulus;
     if (!pipe.candidate || pipe.ports.size() != 2) {
+        try {
+            if (decompose_profiled_tube(model, target, solid_id_str, topology.revolution, options))
+                return true;
+        } catch (const Standard_Failure&) {
+            // Fall through to the normal unrecognized-pipe result.
+        }
         model.diagnostics.push_back({DiagnosticSeverity::warning,
             "pipe_annulus_not_applicable",
             "The solid is not a certified straight full-annulus pipe.",
@@ -1535,17 +1750,15 @@ bool decompose_solid_pipe_annulus(CadModel& model,
                                    pipe.axial_length).Solid()
             : BRepPrimAPI_MakeCylinder(
                   placement, pipe.inner_radius, pipe.axial_length).Solid();
-        BRepAlgoAPI_Cut cut;
-        detail::build_binary_boolean(cut, outer, inner);
-        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()
-            || !BRepCheck_Analyzer(cut.Shape()).IsValid()) {
+        const auto cut = binary_boolean_shape<BRepAlgoAPI_Cut>("cut", outer, inner);
+        if (cut.IsNull() || !BRepCheck_Analyzer(cut).IsValid()) {
             model.diagnostics.push_back({DiagnosticSeverity::warning,
                 "pipe_annulus_reconstruction_failed",
                 "OCCT could not materialize a valid outer-minus-inner pipe.",
                 solid_id_str});
             return false;
         }
-        TopExp_Explorer solids(cut.Shape(), TopAbs_SOLID);
+        TopExp_Explorer solids(cut, TopAbs_SOLID);
         if (!solids.More()) return false;
         const TopoDS_Solid reconstructed = TopoDS::Solid(solids.Current());
         solids.Next();
@@ -2256,6 +2469,37 @@ DecompositionProposal propose_decomposition_candidates_impl(
     auto candidate_budget_available = [&]() {
         return proposal.candidates.size() < max_generated_candidates;
     };
+    auto evaluate_plane = [&](const gp_Pln& plane, const std::string& tool_kind,
+                              const std::string& reason) {
+        DecompositionCandidate candidate;
+        candidate.id = "candidate:" + std::to_string(++candidate_index);
+        candidate.target_id = solid_id_str;
+        candidate.surface_type = "plane";
+        candidate.tool_kind = tool_kind;
+        candidate.reason = reason;
+        candidate.original_volume = original_volume;
+        candidate.plane_valid = true;
+        const gp_Pnt origin = plane.Location();
+        const gp_Dir normal = plane.Axis().Direction();
+        candidate.plane_origin = {origin.X(), origin.Y(), origin.Z()};
+        candidate.plane_normal = {normal.X(), normal.Y(), normal.Z()};
+
+        ConversionReport split_report;
+        const auto pieces = split_solid_by_plane(
+            solid, plane, options, split_report, report_index, tool_kind);
+        candidate.diagnostics = split_report.diagnostics;
+        candidate.rejection_reason = first_diagnostic_reason(candidate.diagnostics);
+        finish_candidate(candidate, pieces);
+        proposal.candidates.push_back(std::move(candidate));
+    };
+    auto evaluate_miter_joints = [&]() {
+        const auto planes = miter_joint_planes(
+            solid, options, max_generated_candidates - proposal.candidates.size());
+        for (const gp_Pln& plane : planes) {
+            evaluate_plane(plane, "miter_joint_plane", "shared_cylinder_edge");
+            if (lazy_first_usable && has_high_confidence_in_proposal()) break;
+        }
+    };
 
     // GEOUNED-style fast path for repeated planar structure: canonicalize
     // planar face supports into parallel families and hand all useful offsets
@@ -2279,6 +2523,8 @@ DecompositionProposal propose_decomposition_candidates_impl(
             BRepAdaptor_Surface adaptor(face, false);
             if (adaptor.GetType() != GeomAbs_Plane) continue;
             gp_Pln plane = adaptor.Plane();
+            if (!plane_can_split_solid(solid, plane, options.linear_tolerance))
+                continue;
             gp_Dir normal = plane.Axis().Direction();
             const double sign_component = std::abs(normal.X()) > 1.0e-12
                 ? normal.X() : std::abs(normal.Y()) > 1.0e-12
@@ -2370,6 +2616,7 @@ DecompositionProposal propose_decomposition_candidates_impl(
     auto evaluate_face = [&](std::size_t face_idx, const TopoDS_Face& face) {
         if (!candidate_budget_available()) return;
         BRepAdaptor_Surface adaptor(face, false);
+        bool can_split = true;
         if (adaptor.GetType() == GeomAbs_Plane) {
             const gp_Pln plane = adaptor.Plane();
             const bool duplicate = std::any_of(
@@ -2386,6 +2633,8 @@ DecompositionProposal propose_decomposition_candidates_impl(
                 });
             if (duplicate) return;
             evaluated_planar_supports.push_back(plane);
+            can_split = plane_can_split_solid(solid, plane, options.linear_tolerance);
+            if (!can_split && lazy_first_usable) return;
         }
         ++candidate_index;
 
@@ -2417,32 +2666,27 @@ DecompositionProposal propose_decomposition_candidates_impl(
         }
 
         ConversionReport split_report;
-        std::vector<TopoDS_Solid> pieces =
-            split_solid_by_face(solid, face, options, split_report,
-                                report_index, face_idx);
+        std::vector<TopoDS_Solid> pieces;
+        if (can_split) {
+            pieces = split_solid_by_face(solid, face, options, split_report,
+                                        report_index, face_idx);
+        } else {
+            add_diag(split_report, DiagnosticSeverity::warning,
+                     "decomposition_plane_cannot_split",
+                     "The solid lies on one side of this face plane within splitting tolerance.",
+                     candidate.source_face_id);
+        }
         candidate.diagnostics = split_report.diagnostics;
         candidate.rejection_reason = first_diagnostic_reason(candidate.diagnostics);
         finish_candidate(candidate, pieces);
         proposal.candidates.push_back(std::move(candidate));
     };
 
-    // High-confidence is the early-stop bar for the lazy path: any
-    // weaker candidate (medium / bbox-fallback) might be beaten by a
-    // not-yet-evaluated face. Only when *no* face produces high do we
-    // fall through to bbox; only when *no* bbox is usable do we give
-    // up. This preserves the baseline's "best candidate wins" semantics
-    // without paying for exhaustive evaluation on the common case.
     if (lazy_first_usable) {
-        // Priority order for the lazy path: convexity-failure face
-        // first (it's usually the natural cut), then remaining faces in
-        // TopExp order. Stop as soon as a *high-confidence* candidate
-        // is found — a merely-usable candidate isn't enough because a
-        // later face may produce a strictly better cut. When no high
-        // candidate exists we evaluate every face and fall through to
-        // the bbox fallback below, preserving the baseline's
-        // best-candidate-wins semantics for the hard cases. The
-        // exhaustive path keeps face-index order so candidate IDs stay
-        // stable for the agent-review workflow.
+        // Start with the actual joint on mitered pipes, then try the
+        // convexity-failure face and remaining faces in TopExp order.
+        // A medium-confidence split can still be beaten by a later cut.
+        if (!has_high_confidence_in_proposal()) evaluate_miter_joints();
         if (!has_high_confidence_in_proposal()
             && has_convexity_failure_face) {
             std::size_t fi = 0;
@@ -2489,11 +2733,10 @@ DecompositionProposal propose_decomposition_candidates_impl(
             }
             evaluate_face(fi, TopoDS::Face(face_exp.Current()));
         }
+        evaluate_miter_joints();
     }
 
-    const bool has_usable_face_candidate = has_usable_in_proposal();
-
-    if (!has_usable_face_candidate) {
+    if (!has_usable_in_proposal()) {
         const BBox bbox = bbox_from_shape(solid);
         if (bbox.valid) {
             struct AxisFallback {
@@ -2543,8 +2786,8 @@ DecompositionProposal propose_decomposition_candidates_impl(
                 }
             }
 
-            // The bbox section is already gated by "no usable face
-            // candidate" — so it only fires on hard pieces, and only 3
+            // The bbox section is already gated by "no usable candidate"
+            // so it only fires on hard pieces, and only 3
             // splits are involved. We evaluate all 3 (no lazy stop) and
             // let the final sort pick the best by score. The cost is
             // bounded by 3 splitter calls; the coverage gain on parts
@@ -2556,32 +2799,9 @@ DecompositionProposal propose_decomposition_candidates_impl(
                     break;
                 }
                 ++bbox_attempts;
-                ++candidate_index;
-                DecompositionCandidate candidate;
-                candidate.id = "candidate:" + std::to_string(candidate_index);
-                candidate.target_id = solid_id_str;
-                candidate.surface_type = "plane";
-                candidate.tool_kind = std::string("bbox_plane_") + fallback.axis;
-                candidate.reason = "bbox_axis_fallback";
-                candidate.original_volume = original_volume;
-                candidate.plane_valid = true;
-                candidate.plane_origin = {fallback.point.X(),
-                                          fallback.point.Y(),
-                                          fallback.point.Z()};
-                candidate.plane_normal = {fallback.normal.X(),
-                                          fallback.normal.Y(),
-                                          fallback.normal.Z()};
-
-                ConversionReport split_report;
-                const gp_Pln plane(fallback.point, fallback.normal);
-                std::vector<TopoDS_Solid> pieces =
-                    split_solid_by_plane(solid, plane, options, split_report,
-                                         report_index, candidate.tool_kind);
-                candidate.diagnostics = split_report.diagnostics;
-                candidate.rejection_reason =
-                    first_diagnostic_reason(candidate.diagnostics);
-                finish_candidate(candidate, pieces);
-                proposal.candidates.push_back(std::move(candidate));
+                evaluate_plane(gp_Pln(fallback.point, fallback.normal),
+                               std::string("bbox_plane_") + fallback.axis,
+                               "bbox_axis_fallback");
             }
 
             // Multi-tool variant: try all three axis-aligned planes at
@@ -2666,7 +2886,7 @@ DecompositionProposal propose_decomposition_candidates(
     const CadModel& model,
     const std::string& solid_id_str,
     const ConversionOptions& options) {
-    // Exhaustive: every face, every bbox axis, the multi-tool variant.
+    // Exhaustive: every face and miter joint, followed by bbox fallbacks.
     // Used by `decompose-suggest` where the caller (human or agent) wants
     // to see all options.
     return propose_decomposition_candidates_impl(model,
@@ -2685,8 +2905,8 @@ DecompositionProposal propose_bsp_decomposition_candidates(
     const std::string& solid_id_str,
     const ConversionOptions& options) {
     // BSP path: same candidate ladder as the exhaustive proposer, but
-    // lazy — stop as soon as a usable candidate is found. Priority order
-    // is convexity-failure face, then remaining faces, then bbox axes
+    // lazy — stop as soon as a high-confidence candidate is found. Try miter
+    // joints, the convexity-failure face, remaining faces, then bbox axes
     // (longest first). The multi-tool variant is excluded; it was the
     // runaway-prone candidate when auto-selected inside the BSP loop.
     return propose_decomposition_candidates_impl(model,
@@ -3099,6 +3319,7 @@ bool replace_solid_with_bbox(CadModel& model,
     remove_solid(model, id);
     add_synthetic_box(model, bbox, options.default_material_id, options.default_density,
                       next_synthetic_id(model) + "/bbox_from_" + id);
+    model.synthetic_bodies.back().uses_default_material = true;
     return true;
 }
 
@@ -3188,6 +3409,7 @@ bool replace_solid_with_bbox_cylinder(CadModel& model,
     add_synthetic_cylinder(model, base, height, radius,
                            options.default_material_id, options.default_density,
                            next_synthetic_id(model) + "/bbox_cylinder_from_" + id);
+    model.synthetic_bodies.back().uses_default_material = true;
     return true;
 }
 
@@ -3239,6 +3461,7 @@ bool replace_solid_with_fitted_cylinder(CadModel& model,
     add_synthetic_cylinder(model, candidate.base, candidate.height, candidate.radius,
                            options.default_material_id, options.default_density,
                            next_synthetic_id(model) + "/fitted_cylinder_from_" + id);
+    model.synthetic_bodies.back().uses_default_material = true;
     return true;
 }
 
@@ -3290,6 +3513,7 @@ bool replace_solid_with_fitted_sphere(CadModel& model,
     add_synthetic_sphere(model, candidate.center, candidate.radius,
                          options.default_material_id, options.default_density,
                          next_synthetic_id(model) + "/fitted_sphere_from_" + id);
+    model.synthetic_bodies.back().uses_default_material = true;
     return true;
 }
 
@@ -3342,6 +3566,7 @@ bool replace_solid_with_fitted_cone(CadModel& model,
                        candidate.base_radius, candidate.top_radius,
                        options.default_material_id, options.default_density,
                        next_synthetic_id(model) + "/fitted_cone_from_" + id);
+    model.synthetic_bodies.back().uses_default_material = true;
     return true;
 }
 

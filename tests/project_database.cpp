@@ -80,7 +80,7 @@ int main() {
     {
         csgify::ProjectStore project(root);
         assert(project.open(&error));
-        assert(project.schema_version(&error) == 8);
+        assert(project.schema_version(&error) == 9);
         assert(project.counts(&error).sources == 0);
         assert(project.counts(&error).autonomy_requests == 0);
         assert(project.counts(&error).agent_conversations == 0);
@@ -729,7 +729,7 @@ int main() {
     {
         csgify::ProjectStore migrated(migration_root);
         assert(migrated.open(&error));
-        assert(migrated.schema_version(&error) == 8);
+        assert(migrated.schema_version(&error) == 9);
         const auto legacy = migrated.find_autonomy_request(
             "request:legacy-running", &error);
         assert(legacy && legacy->lease_owner.empty());
