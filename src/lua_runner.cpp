@@ -824,14 +824,6 @@ void push_hole_fill_proposal_table(lua_State* L,
     lua_setfield(L, -2, "diagnostics");
 }
 
-MaterialPhase material_phase_from_string(const std::string& value) {
-    if (value == "solid") return MaterialPhase::solid;
-    if (value == "liquid") return MaterialPhase::liquid;
-    if (value == "gas") return MaterialPhase::gas;
-    if (value == "vacuum") return MaterialPhase::vacuum;
-    return MaterialPhase::unknown;
-}
-
 MediumPortDisposition medium_disposition_from_string(
     const std::string& value) {
     if (value == "cap_here") return MediumPortDisposition::cap_here;
@@ -1601,8 +1593,12 @@ int l_define_material(lua_State* L) {
     if (lua_isstring(L, -1)) material.id = lua_tostring(L, -1);
     lua_pop(L, 1);
     lua_getfield(L, 3, "phase");
-    if (lua_isstring(L, -1))
-        material.phase = material_phase_from_string(lua_tostring(L, -1));
+    if (!lua_isnil(L, -1)) {
+        const std::string_view phase = luaL_checkstring(L, -1);
+        material.phase = material_phase_from_name(phase);
+        if (phase != material_phase_name(material.phase))
+            return luaL_error(L, "invalid material phase");
+    }
     lua_pop(L, 1);
     lua_getfield(L, 3, "density");
     if (lua_isnumber(L, -1)) material.density = lua_tonumber(L, -1);
@@ -1617,7 +1613,12 @@ std::optional<NewFluidMaterial> new_fluid_from_lua(lua_State* L) {
     std::optional<NewFluidMaterial> fluid;
     if (!lua_isnil(L, -2) || !lua_isnil(L, -1)) {
         fluid.emplace();
-        fluid->phase = material_phase_from_string(luaL_checkstring(L, -2));
+        if (!lua_isnil(L, -2)) {
+            const std::string_view phase = luaL_checkstring(L, -2);
+            fluid->phase = material_phase_from_name(phase);
+            if (phase != material_phase_name(fluid->phase))
+                luaL_error(L, "invalid new material phase");
+        }
         fluid->density_g_cm3 = luaL_checknumber(L, -1);
     }
     lua_pop(L, 2);

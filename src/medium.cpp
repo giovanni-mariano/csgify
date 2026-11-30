@@ -127,9 +127,9 @@ MediumRequestValidation validate_medium_generation_request(
             });
         if (material == materials.end()) {
             error("medium_request_unknown_material");
-        } else if (material->phase != MaterialPhase::liquid
-                   && material->phase != MaterialPhase::gas) {
-            error("medium_request_material_not_fluid");
+        } else if (request.fill_mode == MediumFillMode::level
+                   && material->phase != MaterialPhase::liquid) {
+            error("medium_partial_primary_not_liquid");
         }
     }
 
@@ -215,7 +215,7 @@ DecisionRequest medium_decision(const MediumGenerationRequest& request,
     decision.summary = summary;
     decision.candidates.push_back({
         "action:resolve_medium_ports", "apply_contained_medium", "review",
-        "Select a fluid material and explicitly resolve both pipe ports.", {}});
+        "Select a material and explicitly resolve both pipe ports.", {}});
     return decision;
 }
 
@@ -1149,13 +1149,6 @@ MediumGenerationProposal propose_pipe_network_medium(
             "The primary material needs a positive MCNP material number.");
         return proposal;
     }
-    if (request.fill_mode == MediumFillMode::level
-        && primary_material->phase != MaterialPhase::liquid) {
-        proposal_error(proposal, "medium_partial_primary_not_liquid",
-            "The primary material of a level fill must be liquid.");
-        return proposal;
-    }
-
     std::unordered_map<std::string, std::size_t> port_index;
     std::unordered_map<std::string, std::string> local_alias;
     if (!request.seed_points_or_faces.empty()) {
@@ -1396,10 +1389,12 @@ MediumGenerationProposal propose_pipe_network_medium(
             ? solid_count(built.primary_materialized) : 0;
     proposal.certificate.gas_pocket_count = built.complement_materialized.IsNull()
         ? 0 : solid_count(built.complement_materialized);
-    proposal.certificate.phase_coverage_delta = std::abs(
-        proposal.certificate.generated_volume
-        - proposal.certificate.liquid_volume
-        - proposal.certificate.gas_volume);
+    if (request.fill_mode == MediumFillMode::level) {
+        proposal.certificate.phase_coverage_delta = std::abs(
+            proposal.certificate.generated_volume
+            - proposal.certificate.liquid_volume
+            - proposal.certificate.gas_volume);
+    }
     const double coverage_tolerance = std::max(
         1.0e-10, proposal.certificate.generated_volume * 1.0e-9);
     bool phase_geometry_exact = true;
@@ -1561,7 +1556,7 @@ bool apply_straight_pipe_medium(
         metadata.display_name = model.strings.intern(
             "Contained medium " + fresh.request.id);
         metadata.description = model.strings.intern(
-            "Generated full-fill fluid region inside a certified straight pipe lumen.");
+            "Generated material region inside a certified pipe lumen.");
         metadata.engineering_role = model.strings.intern("contained_medium");
         metadata.tags.push_back(model.strings.intern("generated_medium"));
         metadata.annotations.push_back({

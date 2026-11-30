@@ -1,0 +1,6 @@
+solid:1 material 7 added 62.8319 removed 0
+solid:2 material 8 added 62.8319 removed 0
+solid:3 material 9 added 0 removed 61.5752
+Clearance filled: 64.0885 (source units cubed)
+Before CSG build: 3 cells, 29 surfaces
+After CSG build: 2 cells, 12 surfaces

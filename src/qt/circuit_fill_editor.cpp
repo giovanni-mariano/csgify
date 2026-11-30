@@ -150,6 +150,10 @@ void CircuitFillEditor::refreshBoundaries() {
     }
 }
 
+MediumFillMode CircuitFillEditor::fillMode() const {
+    return mode_->currentIndex() == 1 ? MediumFillMode::level : MediumFillMode::full;
+}
+
 QString CircuitFillEditor::configure(MediumGenerationRequest& request) const {
     request.id = name_->text().trimmed().toStdString();
     if (request.id.empty()) return tr("Enter a circuit ID for the inventory.");
@@ -158,8 +162,8 @@ QString CircuitFillEditor::configure(MediumGenerationRequest& request) const {
             return tr("Choose a boundary for %1.").arg(port.label);
         request.ports.push_back(port.decision);
     }
-    if (mode_->currentIndex() == 1) {
-        request.fill_mode = MediumFillMode::level;
+    request.fill_mode = fillMode();
+    if (request.fill_mode == MediumFillMode::level) {
         request.target_volume_fraction = fraction_->value() / 100.0;
         request.complement_material_id = gas_->currentData().toString().toStdString();
     }

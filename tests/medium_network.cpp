@@ -58,7 +58,11 @@ int main() {
     gas.id = "material:8";
     gas.phase = csgify::MaterialPhase::gas;
     gas.density = -0.001;
-    model.materials = {water, gas};
+    csgify::MaterialDefinition steel;
+    steel.id = "material:9";
+    steel.phase = csgify::MaterialPhase::solid;
+    steel.density = -7.85;
+    model.materials = {water, gas, steel};
     for (int i = 1; i <= 2; ++i) {
         csgify::ComponentInstance instance;
         instance.id = "inst:pipe-" + std::to_string(i);
@@ -86,7 +90,7 @@ int main() {
     csgify::MediumGenerationRequest full;
     full.id = "medium:connected-loop";
     full.host_component_ids = {"inst:pipe-1", "inst:pipe-2"};
-    full.material_id = water.id;
+    full.material_id = steel.id;
     full.ports = {
         decision(first_end, csgify::MediumPortDisposition::cap_here),
         decision(first_join, csgify::MediumPortDisposition::connect_to_port,
@@ -104,20 +108,26 @@ int main() {
     assert(connected.network.connected_component_count == 1);
     assert(connected.certificate.network_segment_count == 2);
     assert(connected.certificate.overlap_test_passed);
+    assert(connected.certificate.phase_coverage_passed);
+    assert(connected.certificate.phase_coverage_delta == 0.0);
     assert(csgify::apply_straight_pipe_medium(model, connected, true, options));
     assert(model.cad_boolean_bodies.size() == 1);
     assert(model.cad_boolean_bodies[0].positive_cells.size() == 2);
-    assert(model.cad_boolean_bodies[0].material_id == 7);
+    assert(model.cad_boolean_bodies[0].material_id == 9);
 
     csgify::CadModel partial_model;
     partial_model.root = root;
-    partial_model.materials = {water, gas};
+    partial_model.materials = {water, gas, steel};
     partial_model.component_instances = model.component_instances;
     csgify::MediumGenerationRequest partial = full;
     partial.id = "medium:half-full-loop";
     partial.fill_mode = csgify::MediumFillMode::level;
     partial.target_volume_fraction = 0.5;
     partial.complement_material_id = gas.id;
+    const auto invalid_partial = csgify::propose_straight_pipe_medium(partial_model, partial, options);
+    assert(!invalid_partial.ok);
+    assert(invalid_partial.diagnostics.front().code == "medium_partial_primary_not_liquid");
+    partial.material_id = water.id;
     const csgify::MediumGenerationProposal partitioned =
         csgify::propose_straight_pipe_medium(partial_model, partial, options);
     assert(partitioned.ok);

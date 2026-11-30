@@ -60,14 +60,6 @@ bool id_matches(const std::string& left, const std::string& right) {
     return local(left) == local(right);
 }
 
-MaterialPhase material_phase_from_text(const std::string& value) {
-    return value == "solid" ? MaterialPhase::solid
-        : value == "liquid" ? MaterialPhase::liquid
-        : value == "gas" ? MaterialPhase::gas
-        : value == "vacuum" ? MaterialPhase::vacuum
-                             : MaterialPhase::unknown;
-}
-
 MediumPortDisposition medium_port_disposition_from_text(
     const std::string& value) {
     return value == "connect_to_port" ? MediumPortDisposition::connect_to_port
@@ -1114,13 +1106,12 @@ AutonomyProjectPolicy read_autonomy_project_policy_json(
                                   "contained medium material");
             MaterialDefinition material;
             material.id = required_string(*item, "id", "contained medium material");
-            const std::string phase = required_string(
-                *item, "phase", "contained medium material");
-            material.phase = material_phase_from_text(phase);
-            if (material.phase != MaterialPhase::liquid
-                && material.phase != MaterialPhase::gas)
-                throw std::runtime_error(
-                    "contained medium material.phase must be liquid or gas");
+            if (const auto* value = item->get("phase")) {
+                const auto phase = value->as_string();
+                material.phase = material_phase_from_name(phase);
+                if (phase != material_phase_name(material.phase))
+                    throw std::runtime_error("invalid contained medium material.phase");
+            }
             const JsonValue* density = item->get("density");
             if (!density || density->kind != JsonKind::number
                 || !std::isfinite(density->num) || density->num <= 0.0)
@@ -1266,8 +1257,6 @@ int write_autonomy_project_policy_json(
          : policy.contained_medium_materials) {
         if (material.id.empty() || !std::isfinite(material.density)
             || material.density <= 0.0
-            || (material.phase != MaterialPhase::liquid
-                && material.phase != MaterialPhase::gas)
             || !material_ids.insert(material.id).second)
             return -1;
     }
@@ -1499,7 +1488,7 @@ AutonomyQueue read_autonomy_queue_json(const std::string& path) {
                 if (const JsonValue* v = raw_material->get("id"))
                     material.id = v->as_string();
                 if (const JsonValue* v = raw_material->get("phase"))
-                    material.phase = material_phase_from_text(v->as_string());
+                    material.phase = material_phase_from_name(v->as_string());
                 if (const JsonValue* v = raw_material->get("density"))
                     material.density = v->as_number();
                 queue.policy.contained_medium_materials.push_back(

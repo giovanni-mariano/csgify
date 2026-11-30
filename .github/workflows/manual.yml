@@ -1,0 +1,59 @@
+name: Analyst manual
+
+on:
+  pull_request:
+    paths:
+      - 'manual/**'
+      - 'zensical.toml'
+      - 'requirements-docs.txt'
+      - '.github/workflows/manual.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'manual/**'
+      - 'zensical.toml'
+      - 'requirements-docs.txt'
+      - '.github/workflows/manual.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: analyst-manual-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install Zensical
+        run: python -m pip install -r requirements-docs.txt
+      - name: Build and validate the manual
+        run: zensical build --clean --strict
+      - name: Upload the Pages artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/manual
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

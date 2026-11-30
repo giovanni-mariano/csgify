@@ -1076,11 +1076,12 @@ bool emit_document_op(std::ostream& out, const Decision& d, const std::string& d
             << (pockets != d.params.end() && pockets->second->as_bool()
                     ? "true" : "false");
         if (d.op == "apply_contained_medium") {
-            if (!value("new_material_phase").empty()) {
+            if (!value("new_material_phase").empty())
                 out << ", new_material_phase = \"" << lua_escape(value("new_material_phase"))
-                    << "\", new_material_density_g_cm3 = "
+                    << "\"";
+            if (d.params.count("new_material_density_g_cm3"))
+                out << ", new_material_density_g_cm3 = "
                     << format_double(number("new_material_density_g_cm3", 0.0));
-            }
             const auto approved = d.params.find("user_approved");
             out << ", user_approved = "
                 << (approved != d.params.end() && approved->second->as_bool()

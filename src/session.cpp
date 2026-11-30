@@ -2803,10 +2803,9 @@ MediumGenerationProposal prepare_medium(const CadModel& model,
     if (!fluid) return propose_straight_pipe_medium(model, request, options);
     MediumGenerationProposal blocked;
     blocked.request = request;
-    if ((fluid->phase != MaterialPhase::liquid && fluid->phase != MaterialPhase::gas)
-        || !std::isfinite(fluid->density_g_cm3) || fluid->density_g_cm3 <= 0.0) {
+    if (!std::isfinite(fluid->density_g_cm3) || fluid->density_g_cm3 <= 0.0) {
         blocked.diagnostics.push_back(make_error("invalid_fluid_material",
-            "Choose a liquid or gas and enter a positive mass density.", request.material_id));
+            "Enter a positive mass density.", request.material_id));
         return blocked;
     }
     MaterialDefinition material;
@@ -2822,7 +2821,7 @@ MediumGenerationProposal prepare_medium(const CadModel& model,
     for (const auto& existing : model.materials) {
         if (transport_material_number(existing) == number) {
             blocked.diagnostics.push_back(make_error("material_id_in_use",
-                "That material number is in use. Select an existing fluid or choose another number.",
+                "That material number is in use. Select an existing material or choose another number.",
                 request.material_id));
             return blocked;
         }
@@ -2986,8 +2985,7 @@ CommandResult define_material(
     ReportIdMode id_mode) {
     for (CadDocument& document : session.documents) {
         if (document.id != document_id) continue;
-        bool ok = !material.id.empty() && std::isfinite(material.density)
-            && material.phase != MaterialPhase::unknown;
+        bool ok = !material.id.empty() && std::isfinite(material.density);
         if (ok) {
             auto existing = std::find_if(
                 document.model.materials.begin(), document.model.materials.end(),
@@ -3001,7 +2999,7 @@ CommandResult define_material(
         } else {
             document.model.diagnostics.push_back(make_error(
                 "invalid_material_definition",
-                "Material ID, phase, and finite density are required.",
+                "Material ID and finite density are required.",
                 document_id));
         }
         log_document_op(session, document_id, "define_material",
@@ -3058,7 +3056,8 @@ CommandResult apply_contained_medium(
                          static_cast<double>(request.max_worker_count)),
         };
         if (new_material) {
-            params.push_back(param_string("new_material_phase", material_phase_name(new_material->phase)));
+            if (new_material->phase != MaterialPhase::unknown)
+                params.push_back(param_string("new_material_phase", material_phase_name(new_material->phase)));
             params.push_back(param_double("new_material_density_g_cm3", new_material->density_g_cm3));
         }
         for (std::size_t index = 0;

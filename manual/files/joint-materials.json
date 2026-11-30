@@ -1,0 +1,5 @@
+[
+  {"name": "Lower plate", "label": "lower plate", "material": 7, "density": -2.5},
+  {"name": "Upper plate", "label": "upper plate", "material": 8, "density": -3.5},
+  {"name": "Bolt", "label": "bolt", "material": 9, "density": -4.0}
+]

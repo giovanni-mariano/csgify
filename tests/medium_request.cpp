@@ -259,14 +259,16 @@ int main() {
             return decision.kind == "contained_medium_port"
                 && decision.reason == "unresolved_medium_port";
         }));
+    session_request.material_id = "material:9";
+    const csgify::NewFluidMaterial fill_material{csgify::MaterialPhase::unknown, 7.85};
     const csgify::MediumGenerationProposal session_proposal =
         csgify::propose_contained_medium(
             *session, document, session_request,
-            csgify::ReportIdMode::local);
+            csgify::ReportIdMode::local, fill_material);
     assert(session_proposal.ok);
     csgify::CommandResult applied = csgify::apply_contained_medium(
         *session, document, session_request, true,
-        csgify::ReportIdMode::local);
+        csgify::ReportIdMode::local, fill_material);
     assert(applied.ok);
     assert(applied.report.medium_requests.size() == 1);
     assert(applied.report.derived_regions.size() == 1);

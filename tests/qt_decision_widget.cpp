@@ -34,12 +34,16 @@ void exercise_bore_dialog(bool apply_fill, const std::function<bool()>& capture 
     auto* apply = dialog->findChild<QPushButton*>("applyBoreFill");
     auto* number = dialog->findChild<QSpinBox*>();
     assert(density && preview && apply && number && !apply->isEnabled());
-    auto* materials = dialog->findChild<QComboBox*>("boreFluidMaterial");
+    auto* materials = dialog->findChild<QComboBox*>("boreFillMaterial");
     assert(materials && materials->currentData().toString() == "helium:8");
+    const int solid = materials->findData(QStringLiteral("steel:9"));
+    assert(solid >= 0);
+    materials->setCurrentIndex(solid);
     preview->click();
     assert(apply->isEnabled() && density->isHidden());
     materials->setCurrentIndex(materials->count() - 1);
     assert(!apply->isEnabled() && !density->isHidden());
+    assert(dialog->findChildren<QComboBox*>().size() == 1);
     density->setText("-1");
     preview->click();
     assert(!apply->isEnabled());
@@ -79,7 +83,7 @@ void exercise_circuit_dialog(bool commit) {
     auto* apply = dialog->findChild<QPushButton*>("applyBoreFill");
     assert(table && table->rowCount() == 4 && !apply->isEnabled());
     dialog->findChild<QLineEdit*>("circuitId")->setText("primary-cooling");
-    auto* materials = dialog->findChild<QComboBox*>("boreFluidMaterial");
+    auto* materials = dialog->findChild<QComboBox*>("boreFillMaterial");
     materials->setCurrentIndex(materials->count() - 1);
     dialog->findChild<QSpinBox*>()->setValue(7);
     dialog->findChild<QLineEdit*>("boreMassDensity")->setText("0.997");
@@ -114,7 +118,9 @@ void exercise_circuit_dialog(bool commit) {
     assert(!apply->isEnabled() && table->item(joins.back(), 3)->text() == "Undecided");
     select(joins);
     connect_ports->click();
+    assert(materials->findData(QStringLiteral("helium:8")) >= 0);
     dialog->findChild<QComboBox*>("circuitFillMode")->setCurrentIndex(1);
+    assert(materials->findData(QStringLiteral("helium:8")) == -1);
     auto* gas = dialog->findChild<QComboBox*>("circuitGasMaterial");
     gas->setCurrentIndex(gas->findData(QStringLiteral("helium:8")));
     preview->click();
@@ -200,6 +206,11 @@ int main(int argc, char** argv) {
         gas.phase = csgify::MaterialPhase::gas;
         gas.density = -0.000166;
         assert(csgify::define_material(*session, document, gas).ok);
+        csgify::MaterialDefinition steel;
+        steel.id = "steel:9";
+        steel.phase = csgify::MaterialPhase::solid;
+        steel.density = -7.85;
+        assert(csgify::define_material(*session, document, steel).ok);
     }
     const csgify::CommandResult analysis = csgify::analyze(
         *session, document, csgify::ReportIdMode::scoped);
@@ -255,6 +266,7 @@ int main(int argc, char** argv) {
             const auto& applied = csgify::last_report(*session);
             assert(applied.derived_regions.size() == 1 && !fill->isEnabled());
             assert(std::abs(applied.materials.back().density + 0.998) < 1e-10);
+            assert(applied.materials.back().phase == csgify::MaterialPhase::unknown);
             assert(tree->currentItem()->data(0, Qt::UserRole).toString() == host_id);
             assert(tree->currentItem()->isExpanded() && tree->currentItem()->childCount() == 1);
             assert(tree->currentItem()->child(0)->text(0).contains("material:7"));
@@ -264,6 +276,7 @@ int main(int argc, char** argv) {
                 argv[1], {}, {}, {}, false);
             assert(restored.status == 0 && restored.session);
             assert(csgify::last_report(*restored.session).derived_regions.size() == 1);
+            assert(csgify::last_report(*restored.session).materials.back().phase == csgify::MaterialPhase::unknown);
             auto* inventory = window.findChild<QPushButton*>("materialInventoryButton");
             assert(inventory && inventory->isEnabled());
             auto check_inventory = [&](int count) {

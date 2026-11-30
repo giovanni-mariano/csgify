@@ -16,6 +16,7 @@ class CircuitFillEditor final : public QWidget {
 public:
     CircuitFillEditor(const std::vector<const AnalyzedSolid*>& hosts, const ConversionReport& report,
                       std::function<void()> edited, QWidget* parent);
+    MediumFillMode fillMode() const;
     QString configure(MediumGenerationRequest& request) const;
 
 private:

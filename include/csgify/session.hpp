@@ -273,6 +273,7 @@ CommandResult reuse_definition_conversion(
     ReportIdMode id_mode = ReportIdMode::scoped);
 
 // Define a previously unused material together with the generated region.
+// Full fills accept an unspecified phase. Level fills require liquid.
 struct NewFluidMaterial {
     MaterialPhase phase = MaterialPhase::unknown;
     double density_g_cm3 = 0.0;

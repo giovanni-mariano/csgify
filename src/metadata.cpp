@@ -78,4 +78,12 @@ const char* material_phase_name(MaterialPhase phase) {
     return "unknown";
 }
 
+MaterialPhase material_phase_from_name(std::string_view name) {
+    if (name == "solid") return MaterialPhase::solid;
+    if (name == "liquid") return MaterialPhase::liquid;
+    if (name == "gas") return MaterialPhase::gas;
+    if (name == "vacuum") return MaterialPhase::vacuum;
+    return MaterialPhase::unknown;
+}
+
 } // namespace csgify

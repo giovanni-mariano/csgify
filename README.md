@@ -83,7 +83,7 @@ The static site is written to `build/manual`.
 When STEP supplies only the wall of a straight cylindrical or tapered pipe,
 `fill-pipe` creates a separate solid from the inner surface and the two end
 planes. Select the wall's occurrence ID from `csgify inspect` and specify
-an unused MCNP material number and a positive fluid mass density in g/cm³.
+an unused MCNP material number and a positive mass density in g/cm³.
 The default wall material and numbers assigned by `--material-map` are reserved.
 
 ```sh
@@ -92,14 +92,15 @@ csgify fill-pipe pipe.step --host solid:1 --material 7 --density-g-cm3 0.997 --o
 ```
 
 In the Qt geometry workspace, select the pipe wall in the tree or viewport and
-choose **Fill bore…**. Select an existing fluid or enter a new material number,
-phase and mass density. **Preview fill** shows the axial section, the two cap
-centres and the certified volume. **Apply fill** adds the fluid beneath the
+choose **Fill bore…**. Select an existing material or enter a new material number
+and mass density. **Preview fill** shows the axial section, the two cap
+centres and the certified volume. **Apply fill** adds the fill solid beneath the
 pipe in the assembly tree. **Undo** restores the preceding revision, including
 the material list.
 
-Both examples model a full liquid segment ending at the pipe ports. Use
-`--phase gas` for a gas. The STEP output contains the wall and fluid solids.
+Both examples fill the bore up to the pipe ports. A full fill accepts any
+material phase and allows it to be unspecified. The STEP output contains the
+wall and fill solids.
 The MCNP output assigns the contents to material 7 at mass density 0.997.
 Use `--material-map` for wall assignments and supply the material compositions
 in the transport deck. MCNP export warns when a material cell has zero density
@@ -114,8 +115,9 @@ joints.
 Choose a full fill or enter a partial liquid volume percentage under gravity
 along −Z. For a partial fill, choose an existing gas material to model the
 remaining space or explicitly leave it unassigned. **Preview fill** checks
-the connections and displays total, liquid and gas-space volumes. The preview
-shows the whole lumen, with green rings at joints and amber rings at outer
+the connections and displays the total volume. Partial fills also show the
+liquid and gas-space volumes. The preview shows the whole lumen, with green
+rings at joints and amber rings at outer
 ends. **Apply fill** creates the modeled phase bodies under the circuit ID.
 Undo removes the whole fill in one step.
 

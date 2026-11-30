@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory() as directory:
     assert "warning material_density_missing" in result.stderr
     assert f"MCNP cell {wall_cell[1]} uses material 1" in result.stderr
 
+    fill_pipe("--phase", "solid", "--out", deck)
+    assert re.search(r"^\d+ 7 -0\.997 ", deck.read_text(), re.MULTILINE)
+
     material_map = base / "materials.json"
     material_map.write_text(json.dumps([{
         "name": "steel wall", "label": "Open CASCADE STEP translator 8.0 1",

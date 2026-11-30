@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -27,7 +28,7 @@ public:
     explicit BoreSection(const PipeAnnulusTopology& pipe, QWidget* parent)
         : QWidget(parent), pipe_(pipe) {
         setMinimumSize(320, 135);
-        setAccessibleName(tr("Axial section with the pipe wall, fluid and both end caps"));
+        setAccessibleName(tr("Axial section with the pipe wall, fill and both end caps"));
     }
 
 protected:
@@ -88,30 +89,19 @@ bool review_bore_fill(QWidget* parent, Session& session, const DocumentId& docum
     auto* form = new QFormLayout();
     layout->addLayout(form);
     auto* materials = new QComboBox(&dialog);
-    materials->setObjectName(QStringLiteral("boreFluidMaterial"));
+    materials->setObjectName(QStringLiteral("boreFillMaterial"));
     std::set<int> reserved;
     for (const auto& m : report.materials) {
         const int number = transport_material_number(m);
-        if (number <= 0) continue;
-        reserved.insert(number);
-        if ((m.phase != MaterialPhase::liquid && m.phase != MaterialPhase::gas) ||
-            !std::isfinite(m.density) || m.density == 0.0) continue;
-        const QString units = m.density < 0 ? QObject::tr("g/cm³") : QObject::tr("atoms/barn·cm");
-        materials->addItem(QObject::tr("%1 · %2 · %3 %4")
-            .arg(QString::fromStdString(m.id), QString::fromLatin1(material_phase_name(m.phase)),
-                 QString::number(std::abs(m.density), 'g', 10), units), QString::fromStdString(m.id));
+        if (number > 0) reserved.insert(number);
     }
-    materials->addItem(QObject::tr("New fluid material…"));
-    form->addRow(QObject::tr("Fluid"), materials);
+    form->addRow(QObject::tr("Material"), materials);
     auto* material_number = new QSpinBox(&dialog);
     material_number->setRange(1, std::numeric_limits<int>::max());
     int unused = 1;
     while (reserved.count(unused) && unused < material_number->maximum()) ++unused;
     material_number->setValue(unused);
     form->addRow(QObject::tr("MCNP material number"), material_number);
-    auto* phase = new QComboBox(&dialog);
-    phase->addItems({QObject::tr("Liquid"), QObject::tr("Gas")});
-    form->addRow(QObject::tr("Phase"), phase);
     auto* density = new QLineEdit(&dialog);
     density->setObjectName(QStringLiteral("boreMassDensity"));
     form->addRow(QObject::tr("Mass density (g/cm³)"), density);
@@ -137,18 +127,39 @@ bool review_bore_fill(QWidget* parent, Session& session, const DocumentId& docum
     preview->setObjectName(QStringLiteral("previewBoreFill"));
     apply->setObjectName(QStringLiteral("applyBoreFill"));
     layout->addWidget(buttons);
+    std::optional<MediumFillMode> listed_mode;
     invalidate = [&]() {
+        const auto mode = circuit ? circuit->fillMode() : MediumFillMode::full;
+        if (listed_mode != mode) {
+            const QSignalBlocker blocker(materials);
+            const auto selected = materials->currentData();
+            materials->clear();
+            for (const auto& material : report.materials) {
+                if (transport_material_number(material) <= 0 || !std::isfinite(material.density)
+                    || material.density == 0.0
+                    || (mode == MediumFillMode::level && material.phase != MaterialPhase::liquid)) continue;
+                const auto id = QString::fromStdString(material.id);
+                const auto units = material.density < 0 ? QObject::tr("g/cm³") : QObject::tr("atoms/barn·cm");
+                materials->addItem(QObject::tr("%1 · %2 %3")
+                    .arg(id, QString::number(std::abs(material.density), 'g', 10), units), id);
+            }
+            materials->addItem(QObject::tr("New material…"));
+            if (listed_mode) {
+                const int index = selected.isValid() ? materials->findData(selected) : -1;
+                materials->setCurrentIndex(index >= 0 ? index : materials->count() - 1);
+            }
+            listed_mode = mode;
+        }
         const bool create = !materials->currentData().isValid();
-        for (QWidget* field : std::initializer_list<QWidget*>{material_number, phase, density})
-            form->setRowVisible(field, create);
+        form->setRowVisible(material_number, create);
+        form->setRowVisible(density, create);
         if (apply->isEnabled()) show_preview(nullptr);
         apply->setEnabled(false);
         if (section) section->hide();
-        evidence->setText(network ? QObject::tr("Preview the circuit to check connectivity and volumes.") : QObject::tr("The fluid will stop at the two pipe ends. Preview to check its volume and clearance."));
+        evidence->setText(network ? QObject::tr("Preview the circuit to check connectivity and volumes.") : QObject::tr("The fill will stop at the two pipe ends. Preview to check its volume and clearance."));
     };
     QObject::connect(materials, &QComboBox::currentIndexChanged, &dialog, invalidate);
     QObject::connect(material_number, &QSpinBox::valueChanged, &dialog, invalidate);
-    QObject::connect(phase, &QComboBox::currentIndexChanged, &dialog, invalidate);
     QObject::connect(density, &QLineEdit::textChanged, &dialog, invalidate);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -163,17 +174,6 @@ bool review_bore_fill(QWidget* parent, Session& session, const DocumentId& docum
         request.id = "medium:bore:" + host_ids.front();
         request.host_component_ids = host_ids;
         request.material_id = materials->currentData().toString().toStdString();
-        if (!materials->currentData().isValid()) {
-            bool valid = false;
-            const double mass_density = density->text().trimmed().toDouble(&valid);
-            if (!valid || !std::isfinite(mass_density) || mass_density <= 0.0) {
-                evidence->setText(QObject::tr("Enter a positive mass density in g/cm³."));
-                return;
-            }
-            request.material_id = "material:" + std::to_string(material_number->value());
-            fluid = NewFluidMaterial{phase->currentIndex() == 0 ? MaterialPhase::liquid : MaterialPhase::gas,
-                                     mass_density};
-        }
         if (circuit) {
             QString error = circuit->configure(request);
             if (used_request_ids.count(request.id)) error = QObject::tr("This circuit ID is already in use.");
@@ -185,6 +185,18 @@ bool review_bore_fill(QWidget* parent, Session& session, const DocumentId& docum
             for (const auto& port : pipe.ports)
                 request.ports.push_back({port.id, MediumPortDisposition::cap_here});
         }
+        if (!materials->currentData().isValid()) {
+            bool valid = false;
+            const double mass_density = density->text().trimmed().toDouble(&valid);
+            if (!valid || !std::isfinite(mass_density) || mass_density <= 0.0) {
+                evidence->setText(QObject::tr("Enter a positive mass density in g/cm³."));
+                return;
+            }
+            request.material_id = "material:" + std::to_string(material_number->value());
+            const auto phase = request.fill_mode == MediumFillMode::level
+                ? MaterialPhase::liquid : MaterialPhase::unknown;
+            fluid = NewFluidMaterial{phase, mass_density};
+        }
         const auto result = propose_contained_medium(session, document, request, ReportIdMode::local, fluid);
         if (!result.ok) {
             evidence->setText(result.diagnostics.empty() ? QObject::tr("The bore fill could not be certified.")
@@ -195,18 +207,19 @@ bool review_bore_fill(QWidget* parent, Session& session, const DocumentId& docum
             const auto& cert = result.certificate;
             QString summary = QObject::tr("Green rings mark connections. Amber rings mark circuit boundaries.\n"
                 "%1 segments · %2 connections · %3 circuit\n"
-                "Total %4 %7³ · liquid %5 %7³ · gas space %6 %7³")
+                "Total %4 %5³")
                 .arg(cert.network_segment_count).arg(cert.network_connection_count)
                 .arg(cert.network_connected_component_count).arg(cert.generated_volume, 0, 'g', 9)
-                .arg(cert.liquid_volume, 0, 'g', 9).arg(cert.gas_volume, 0, 'g', 9).arg(unit);
+                .arg(unit);
             if (request.fill_mode == MediumFillMode::level) {
-                summary += QObject::tr("\nViewport shows the full lumen. Gas space is %1.")
+                summary += QObject::tr("\nLiquid %1 %3³ · gas space %2 %3³\nViewport shows the full lumen. Gas space is %4.")
+                    .arg(cert.liquid_volume, 0, 'g', 9).arg(cert.gas_volume, 0, 'g', 9).arg(unit)
                     .arg(request.complement_material_id.empty() ? QObject::tr("unassigned")
                         : QString::fromStdString(request.complement_material_id));
             }
             evidence->setText(summary);
         } else {
-            QString summary = QObject::tr("Axial section · grey wall, blue fluid\n%1 · certified volume %2 %3³")
+            QString summary = QObject::tr("Axial section · grey wall, blue fill\n%1 · certified volume %2 %3³")
                 .arg(QString::fromStdString(request.material_id),
                      QString::number(result.certificate.generated_volume, 'g', 9), unit);
             for (std::size_t i = 0; i < pipe.ports.size(); ++i) {

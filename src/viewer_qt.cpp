@@ -2697,8 +2697,7 @@ private:
                 "Base radius: %4; top radius: %5<br>Generated volume: %6<br>"
                 "Solid valid: %7; closed: %8; leak test: %9; overlap test: %10<br>"
                 "Unresolved ports: %11<br>Segments: %12; connections: %13; circuits: %14<br>"
-                "Obstacle subtraction: %15; phase coverage: %16; protected interfaces: %17<br>"
-                "Liquid: %18; gas: %19; liquid pockets: %20; gas pockets: %21")
+                "Obstacle subtraction: %15; protected interfaces: %16")
                 .arg(QString::fromStdString(review.medium_request.id))
                 .arg(QString::fromStdString(medium.host_component_id))
                 .arg(medium.conical ? QStringLiteral("truncated cone")
@@ -2715,12 +2714,16 @@ private:
                 .arg(medium.certificate.network_connection_count)
                 .arg(medium.certificate.network_connected_component_count)
                 .arg(medium.certificate.obstacle_subtraction_passed ? "passed" : "failed")
-                .arg(medium.certificate.phase_coverage_passed ? "passed" : "failed")
-                .arg(medium.certificate.protected_interface_passed ? "passed" : "failed")
-                .arg(number(medium.certificate.liquid_volume))
-                .arg(number(medium.certificate.gas_volume))
-                .arg(medium.certificate.liquid_pocket_count)
-                .arg(medium.certificate.gas_pocket_count);
+                .arg(medium.certificate.protected_interface_passed ? "passed" : "failed");
+            if (medium.request.fill_mode == MediumFillMode::level) {
+                html += QStringLiteral("<br>Phase coverage: %1<br>"
+                    "Liquid: %2; gas: %3; liquid pockets: %4; gas pockets: %5")
+                    .arg(medium.certificate.phase_coverage_passed ? "passed" : "failed")
+                    .arg(number(medium.certificate.liquid_volume))
+                    .arg(number(medium.certificate.gas_volume))
+                    .arg(medium.certificate.liquid_pocket_count)
+                    .arg(medium.certificate.gas_pocket_count);
+            }
         } else if (html.isEmpty()) {
             html = QStringLiteral("Select a solid or review candidate. All accepted "
                                   "mutations use the session API and decision log.");
@@ -3864,18 +3867,15 @@ bool edit_medium_request(QWidget* parent,
     if (request->host_component_ids.size() > 1) {
         *certified = propose_contained_medium(
             session, document_id, *request, ReportIdMode::local);
-        const QString summary = certified->ok
+        QString summary = certified->ok
             ? QStringLiteral(
                 "Connected network certificate passed.\n\n"
                 "Segments: %1\nConnections: %2\nCircuits: %3\n"
-                "Generated volume: %4\nLiquid: %5\nGas: %6\n"
-                "The 3D review will show every lumen segment before commit.")
+                "Generated volume: %4")
                 .arg(certified->certificate.network_segment_count)
                 .arg(certified->certificate.network_connection_count)
                 .arg(certified->certificate.network_connected_component_count)
                 .arg(number(certified->certificate.generated_volume))
-                .arg(number(certified->certificate.liquid_volume))
-                .arg(number(certified->certificate.gas_volume))
             : QStringLiteral("Connected network is blocked: %1")
                 .arg(QString::fromStdString(certified->diagnostics.empty()
                     ? "certificate_failed"
@@ -3885,6 +3885,12 @@ bool edit_medium_request(QWidget* parent,
                 QStringLiteral("Contained-medium network blocked"), summary);
             return false;
         }
+        if (request->fill_mode == MediumFillMode::level) {
+            summary += QStringLiteral("\nLiquid: %1\nGas: %2")
+                .arg(number(certified->certificate.liquid_volume))
+                .arg(number(certified->certificate.gas_volume));
+        }
+        summary += QStringLiteral("\nThe 3D review will show every lumen segment before commit.");
         return QMessageBox::question(parent,
             QStringLiteral("Review contained-medium network"), summary,
             QMessageBox::Ok | QMessageBox::Cancel) == QMessageBox::Ok;
@@ -3895,7 +3901,7 @@ bool edit_medium_request(QWidget* parent,
     dialog.resize(620, 430);
     auto* layout = new QVBoxLayout(&dialog);
     auto* introduction = new QLabel(
-        QStringLiteral("Select the physical fluid, host pipe, and treatment "
+        QStringLiteral("Select the fill material, host pipe, and treatment "
                        "of every lumen boundary. Apply remains disabled until "
                        "a fresh OCCT certificate passes."), &dialog);
     introduction->setWordWrap(true);
@@ -3903,11 +3909,8 @@ bool edit_medium_request(QWidget* parent,
     auto* form = new QFormLayout();
     auto* material_combo = new QComboBox(&dialog);
     for (const MaterialDefinition& material : materials) {
-        if (material.phase != MaterialPhase::liquid
-            && material.phase != MaterialPhase::gas) continue;
         material_combo->addItem(
-            QString::fromStdString(material.id + " ("
-                + material_phase_name(material.phase) + ")"),
+            QString::fromStdString(material.id),
             QString::fromStdString(material.id));
     }
     auto* host_combo = new QComboBox(&dialog);

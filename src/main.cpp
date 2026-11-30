@@ -99,17 +99,16 @@ constexpr VerbHelp kVerbHelp[] = {
     {"fill-pipe",
      "fill-pipe input.step --host solid:N --material N --density-g-cm3 X\n"
      "                            (--out-step filled.step | --out geometry.i | --inventory [--expected volumes.json])\n"
-     "                            [--phase liquid|gas] [--material-map materials.json]",
+     "                            [--material-map materials.json]",
      "Create a separate material solid filling one straight cylindrical or conical pipe bore.",
      "  --host ID             pipe wall occurrence from inspect\n"
      "  --material N          unused MCNP material number for the contents\n"
      "  --density-g-cm3 X     positive mass density of the contents\n"
-     "  --phase liquid|gas    default is liquid\n"
      "  --material-map PATH   material assignments for the imported components\n"
      "  --out-step PATH       export CAD geometry including the new solid\n"
      "  --out PATH            export MCNP cells with the assigned material and density\n"
      "  --inventory           write the filled model inventory to stdout as CSV",
-     "Fill the entire bore up to both end planes. Each end plane terminates the fluid region."},
+     "Fill the entire bore up to both end planes."},
     {"heal-bore",
      "heal-bore input.step --face face:N.M [--face face:N.M] [--remove solid:N]\n"
      "                    --approx-volume P% [--approx-body-volume P%] [--material-map PATH]\n"
@@ -464,8 +463,8 @@ constexpr VerbHelp kVerbHelp[] = {
      "  --max-intermediate-residuals N    residual-child limit (default: 4)\n"
      "  --min-piece-fraction X            reject autonomous slivers\n"
      "  --allow-removal FRACTION          opt in to tiny high-confidence removals\n"
-     "  --allow-contained-medium ID:PHASE:DENSITY\n"
-     "                                    authorize an exact configured fluid material\n"
+     "  --allow-contained-medium ID[:PHASE]:DENSITY\n"
+     "                                    authorize a material for contained-medium generation\n"
      "  --allow-approximate-surface DEV   opt in with maximum deviation\n"
      "  --approx-volume P%                immutable symmetric-difference budget\n"
      "  --approx-shatter                  permit measured numerical shatter loss\n"
@@ -506,8 +505,8 @@ constexpr VerbHelp kVerbHelp[] = {
      "  --max-relative-delta X             advertise autonomous volume budget\n"
      "  --allow-certified-intermediate X  advertise bounded progress-split policy\n"
      "  --allow-removal FRACTION           advertise removal policy\n"
-     "  --allow-contained-medium ID:PHASE:DENSITY\n"
-     "                                     advertise an authorized fluid material\n"
+     "  --allow-contained-medium ID[:PHASE]:DENSITY\n"
+     "                                     advertise an authorized fill material\n"
      "  --allow-approximate-surface DEV    advertise surface deviation policy\n"
      "  --approx-volume P%                 advertise immutable approximation budget\n"
      "  --approx-shatter                   advertise budgeted shatter permission\n"
@@ -899,6 +898,28 @@ double parse_double_arg(const char* text, const char* name) {
     } catch (const std::exception&) {
         fail_invalid_number(name, text);
     }
+}
+
+std::optional<csgify::MaterialDefinition> parse_contained_medium_material(
+    const std::string& specification) {
+    const auto density_separator = specification.rfind(':');
+    if (density_separator == std::string::npos || density_separator == 0) return std::nullopt;
+    csgify::MaterialDefinition material;
+    material.id = specification.substr(0, density_separator);
+    const auto phase_separator = material.id.rfind(':');
+    if (phase_separator != std::string::npos) {
+        // Material IDs such as material:7 retain their numeric suffix.
+        const std::string phase = material.id.substr(phase_separator + 1);
+        material.phase = csgify::material_phase_from_name(phase);
+        if (phase == csgify::material_phase_name(material.phase))
+            material.id.resize(phase_separator);
+        else if (csgify::transport_material_number(material) <= 0)
+            return std::nullopt;
+    }
+    material.density = parse_double_arg(specification.c_str() + density_separator + 1,
+                                         "--allow-contained-medium density");
+    if (material.id.empty() || !std::isfinite(material.density)) return std::nullopt;
+    return material;
 }
 
 std::size_t parse_size_arg(const char* text, const char* name) {
@@ -1369,37 +1390,13 @@ int run_context_command(int argc, char** argv) {
                 parse_double_arg(argv[++i], "--allow-removal");
         } else if (std::strcmp(argv[i], "--allow-contained-medium") == 0
                    && i + 1 < argc) {
-            const std::string specification = argv[++i];
-            const std::size_t density_separator = specification.rfind(':');
-            const std::size_t phase_separator = density_separator == std::string::npos
-                ? std::string::npos
-                : specification.rfind(':', density_separator - 1);
-            if (phase_separator == std::string::npos
-                || density_separator == std::string::npos
-                || phase_separator == 0
-                || density_separator <= phase_separator + 1) {
-                std::cerr << "error invalid_contained_medium_material: expected ID:PHASE:DENSITY\n";
-                return EXIT_FAILURE;
-            }
-            csgify::MaterialDefinition material;
-            material.id = specification.substr(0, phase_separator);
-            const std::string phase = specification.substr(
-                phase_separator + 1,
-                density_separator - phase_separator - 1);
-            material.phase = phase == "liquid" ? csgify::MaterialPhase::liquid
-                : phase == "gas" ? csgify::MaterialPhase::gas
-                                  : csgify::MaterialPhase::unknown;
-            material.density = parse_double_arg(
-                specification.substr(density_separator + 1).c_str(),
-                "--allow-contained-medium density");
-            if (material.id.empty()
-                || material.phase == csgify::MaterialPhase::unknown
-                || !std::isfinite(material.density)) {
-                std::cerr << "error invalid_contained_medium_material: phase must be liquid or gas and density finite\n";
+            auto material = parse_contained_medium_material(argv[++i]);
+            if (!material) {
+                std::cerr << "error invalid_contained_medium_material: expected ID[:PHASE]:DENSITY\n";
                 return EXIT_FAILURE;
             }
             policy.allow_contained_medium_generation = true;
-            policy.contained_medium_materials.push_back(std::move(material));
+            policy.contained_medium_materials.push_back(std::move(*material));
         } else if (std::strcmp(argv[i], "--allow-approximate-surface") == 0
                    && i + 1 < argc) {
             policy.allow_approximate_surface_replacement = true;
@@ -1603,37 +1600,13 @@ int run_autonomy_command(int argc, char** argv) {
                 parse_double_arg(argv[++i], "--allow-removal");
         } else if (std::strcmp(argv[i], "--allow-contained-medium") == 0
                    && i + 1 < argc) {
-            const std::string specification = argv[++i];
-            const std::size_t density_separator = specification.rfind(':');
-            const std::size_t phase_separator = density_separator == std::string::npos
-                ? std::string::npos
-                : specification.rfind(':', density_separator - 1);
-            if (phase_separator == std::string::npos
-                || density_separator == std::string::npos
-                || phase_separator == 0
-                || density_separator <= phase_separator + 1) {
-                std::cerr << "error invalid_contained_medium_material: expected ID:PHASE:DENSITY\n";
-                return EXIT_FAILURE;
-            }
-            csgify::MaterialDefinition material;
-            material.id = specification.substr(0, phase_separator);
-            const std::string phase = specification.substr(
-                phase_separator + 1,
-                density_separator - phase_separator - 1);
-            material.phase = phase == "liquid" ? csgify::MaterialPhase::liquid
-                : phase == "gas" ? csgify::MaterialPhase::gas
-                                  : csgify::MaterialPhase::unknown;
-            material.density = parse_double_arg(
-                specification.substr(density_separator + 1).c_str(),
-                "--allow-contained-medium density");
-            if (material.id.empty()
-                || material.phase == csgify::MaterialPhase::unknown
-                || !std::isfinite(material.density)) {
-                std::cerr << "error invalid_contained_medium_material: phase must be liquid or gas and density finite\n";
+            auto material = parse_contained_medium_material(argv[++i]);
+            if (!material) {
+                std::cerr << "error invalid_contained_medium_material: expected ID[:PHASE]:DENSITY\n";
                 return EXIT_FAILURE;
             }
             policy.allow_contained_medium_generation = true;
-            policy.contained_medium_materials.push_back(std::move(material));
+            policy.contained_medium_materials.push_back(std::move(*material));
         } else if (std::strcmp(argv[i], "--allow-approximate-surface") == 0
                    && i + 1 < argc) {
             policy.allow_approximate_surface_replacement = true;
@@ -6611,7 +6584,7 @@ int run_fill_pipe_command(int argc, char** argv) {
     std::string host, output_step, output_mcnp;
     bool inventory = false;
     std::string expected;
-    std::string phase = "liquid";
+    std::string phase;
     double density = 0.0;
     std::size_t material_number = 0;
     csgify::ConversionOptions options;
@@ -6623,6 +6596,7 @@ int run_fill_pipe_command(int argc, char** argv) {
         if (scan.take_string("--material-map", &options.material_map_path)) continue;
         if (scan.take_string("--out-step", &output_step)) continue;
         if (scan.take_string("--out", &output_mcnp)) continue;
+        // Accept the phase flag from older fill-pipe scripts as optional metadata.
         if (scan.take_string("--phase", &phase)) continue;
         if (scan.take_size("--material", &material_number)) continue;
         if (scan.take_double("--density-g-cm3", &density)) continue;
@@ -6630,11 +6604,12 @@ int run_fill_pipe_command(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     const int output_count = int(!output_step.empty()) + int(!output_mcnp.empty()) + int(inventory);
+    const auto material_phase = csgify::material_phase_from_name(phase);
     if (argc < 3 || host.empty() || output_count != 1
         || (!expected.empty() && !inventory)
         || material_number == 0 || material_number > std::numeric_limits<int>::max()
         || !std::isfinite(density) || density <= 0.0
-        || (phase != "liquid" && phase != "gas")) {
+        || (!phase.empty() && phase != csgify::material_phase_name(material_phase))) {
         print_verb_help(std::cerr, argv[0], *lookup_verb_help("fill-pipe"));
         return EXIT_FAILURE;
     }
@@ -6660,22 +6635,20 @@ int run_fill_pipe_command(int argc, char** argv) {
         std::cerr << "error medium_host_component_not_found: " << host << '\n';
         return EXIT_FAILURE;
     }
-    const csgify::NewFluidMaterial fluid{
-        phase == "liquid" ? csgify::MaterialPhase::liquid : csgify::MaterialPhase::gas,
-        density};
+    const csgify::NewFluidMaterial material{material_phase, density};
     csgify::MediumGenerationRequest request;
     request.id = "medium:bore:" + occurrence->id;
     request.host_component_ids = {occurrence->id};
     request.material_id = "material:" + std::to_string(material_number);
     request.ports = {{"port:1", csgify::MediumPortDisposition::cap_here},
                      {"port:2", csgify::MediumPortDisposition::cap_here}};
-    const auto proposal = csgify::propose_contained_medium(*session, doc, request, local, fluid);
+    const auto proposal = csgify::propose_contained_medium(*session, doc, request, local, material);
     if (!proposal.ok) {
         for (const auto& d : proposal.diagnostics)
             std::cerr << severity_name(d.severity) << ' ' << d.code << ' ' << d.message << '\n';
         return EXIT_FAILURE;
     }
-    const auto applied = csgify::apply_contained_medium(*session, doc, request, true, local, fluid);
+    const auto applied = csgify::apply_contained_medium(*session, doc, request, true, local, material);
     if (!applied.ok) {
         print_diagnostics(applied.report);
         return EXIT_FAILURE;

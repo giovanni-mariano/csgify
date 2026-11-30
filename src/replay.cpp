@@ -1222,11 +1222,7 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
                 if (const JsonValue* value = op.params->get("density"))
                     material.density = value->as_number();
             }
-            material.phase = phase == "liquid" ? MaterialPhase::liquid
-                : phase == "gas" ? MaterialPhase::gas
-                : phase == "solid" ? MaterialPhase::solid
-                : phase == "vacuum" ? MaterialPhase::vacuum
-                                      : MaterialPhase::unknown;
+            material.phase = material_phase_from_name(phase);
             const CommandResult r = define_material(
                 session, doc, material, ReportIdMode::local);
             rec.outcome = r.ok ? Outcome::applied : Outcome::dispatch_failed;
@@ -1387,8 +1383,7 @@ ReconstructedSession execute_recipe(const std::string& recipe_json_path,
                 const auto* density = op.params->get("new_material_density_g_cm3");
                 if (phase || density) {
                     fluid.emplace();
-                    if (phase && phase->as_string() == "liquid") fluid->phase = MaterialPhase::liquid;
-                    if (phase && phase->as_string() == "gas") fluid->phase = MaterialPhase::gas;
+                    if (phase) fluid->phase = material_phase_from_name(phase->as_string());
                     if (density) fluid->density_g_cm3 = density->as_number();
                 }
             }

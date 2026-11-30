@@ -1,0 +1,4 @@
+material,circuit,modeled_cm3,expected_cm3,difference_cm3,assignment_source,zero_density_bodies
+7,"",4.5238934211693032,4.5238934211700004,-6.9722005946459831e-13,"Generated medium (1)",0
+7,"medium:bore:inst:87c139dc44ef0cef4218fe9e279fa95d",4.5238934211693032,,,"Generated medium (1)",0
+12,"",8.0424771931900505,8.0424771931900008,4.9737991503207013e-14,"STEP material map (1)",0

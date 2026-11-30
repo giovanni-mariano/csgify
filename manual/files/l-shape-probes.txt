@@ -1,0 +1,1 @@
+CAD solids=1 cells=1 surfaces=8 probes=8192 inside=4676 outside=3516 bodies_hit=1 ambiguous=0 mismatches=0

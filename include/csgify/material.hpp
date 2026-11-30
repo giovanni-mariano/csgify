@@ -3,6 +3,7 @@
 #include "csgify/metadata.hpp"
 
 #include <string>
+#include <string_view>
 
 namespace csgify {
 
@@ -29,5 +30,6 @@ struct MaterialDefinition {
 int transport_material_number(const MaterialDefinition& material);
 
 const char* material_phase_name(MaterialPhase phase);
+MaterialPhase material_phase_from_name(std::string_view name);
 
 } // namespace csgify

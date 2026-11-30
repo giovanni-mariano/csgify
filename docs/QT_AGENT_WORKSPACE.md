@@ -630,7 +630,7 @@ an explicit one-owner decision.
 Human-review queue items for `apply_contained_medium` open a typed editor
 before geometry review. The editor:
 
-- lists fluid materials configured by the immutable user/project policy;
+- lists fill materials configured by the immutable user/project policy;
 - lists current component occurrences recognized as straight cylindrical or
   conical annular pipes;
 - rebuilds lumen ports from fresh topology rather than trusting the LLM
@@ -641,7 +641,7 @@ before geometry review. The editor:
 - disables **Review certified geometry** until the certificate passes.
 
 Continuing stages the corrected typed request in the session and decision log.
-The ordinary geometry-review window then shows the proposed fluid cylinder or
+The ordinary geometry-review window then shows the proposed fill cylinder or
 frustum as a translucent cyan overlay and performs the final apply through the
 session API. Cancelling the editor leaves the previous request unchanged.
 To author a circuit directly from the geometry workspace, Ctrl-select two
@@ -649,7 +649,7 @@ or more recognized straight or tapered pipe walls and choose **Fill circuit…**
 The boundary table uses each occurrence's own ports. **Connect pair** sets
 both ends of a joint. Reassigning one end clears the abandoned peer. The
 preview checks the centre, radius, opposing normals, and connectivity and
-reports liquid and gas-space volumes. Edits require another preview.
-The applied phase bodies appear under the named circuit in the geometry
-tree and material inventory. Face-seeded fittings use the contained-medium
+reports the total volume, plus liquid and gas-space volumes for a partial fill.
+Edits require another preview. The applied fill bodies appear under the named
+circuit in the geometry tree and material inventory. Face-seeded fittings use the contained-medium
 request API.
